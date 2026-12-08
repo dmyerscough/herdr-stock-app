@@ -1,0 +1,9 @@
+{
+  "place": "right",
+  "size": 340,
+  "title": "Stocks",
+  "palette": [
+    { "title": "Stocks: refresh quotes", "command": "stocks.refresh", "words": "watchlist tickers robinhood" },
+    { "title": "Stocks: pause auto-refresh", "command": "stocks.pause", "words": "watchlist tickers" }
+  ]
+}

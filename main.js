@@ -1,0 +1,607 @@
+// Stocks: a Robinhood watchlist panel. The list shows every ticker's price,
+// day change and 24-hour sparkline; clicking a row opens its chart in place
+// with the Robinhood tabs 1D 1W 1M 3M YTD 1Y 5Y ALL. The 1D tab spans the
+// 24-hour day resetting at 12:01 AM ET (bounds=24_5), while 1W..ALL strip
+// weekends and NYSE holidays. Data: api.robinhood.com's public endpoints.
+import { View, div, image, PathBuilder, Background } from "gpui-kit";
+import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { nextCommand, setShared, shared, theme, window as appWindow } from "herdr";
+import * as RH from "./robinhood.js";
+
+// The watchlist lives in Herdr's shared state (persisted), so every copy sees one list.
+const STORE = "stocks.watchlist.v1";
+// Live overnight samples bridge the gap between closed 5-minute 24_5 bars
+// (and provide overnight movement for non-24h symbols whose bars stay flat).
+const TRAIL_STORE = "stocks.livetrail.v1";
+const STARTER = ["VOO", "NVDA", "AAPL", "MSFT", "AMZN", "TSLA"];
+const QUOTE_INTERVAL_MS = 60_000;
+const LIVE_SAMPLE_MS = 15_000;
+const SPARK_BATCH_SIZE = 3;
+const SPARK_SPACING_MS = 150;
+const LOGO = "mods/stocks/icon.svg";
+// Robinhood's up/down, through the theme so light and dark both read well.
+const up = (t) => t.ansi2;
+const down = (t) => t.ansi1;
+
+function readPrefs(value) {
+  if (value === undefined || value === null) return { version: 1, symbols: [...STARTER], paused: false };
+  const saved = typeof value === "object" ? value : null;
+  const symbols = [];
+  if (saved?.version === 1 && Array.isArray(saved.symbols)) {
+    for (const raw of saved.symbols) {
+      try {
+        const symbol = RH.normalizeSymbol(raw);
+        if (!symbols.includes(symbol)) symbols.push(symbol);
+      } catch { /* skip one bad entry, not the whole list */ }
+    }
+  }
+  return { version: 1, symbols, paused: saved?.version === 1 && saved.paused === true };
+}
+
+function prefsMatch(raw, prefs) {
+  if (raw === undefined || raw === null) {
+    if (prefs.paused || prefs.symbols.length !== STARTER.length) return false;
+    for (let i = 0; i < STARTER.length; i++) if (prefs.symbols[i] !== STARTER[i]) return false;
+    return true;
+  }
+  if (typeof raw !== "object" || raw.version !== 1) return false;
+  if (Boolean(raw.paused) !== prefs.paused) return false;
+  const arr = raw.symbols;
+  if (!Array.isArray(arr) || arr.length !== prefs.symbols.length) return false;
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] !== prefs.symbols[i]) return false;
+  }
+  return true;
+}
+
+/** Validate the persisted trail and drop anything before today's 00:01 AM ET —
+ *  only the 1D chart uses it, and 1D only shows the active 24-hour day. */
+function readTrail(value) {
+  const since = RH.tradingDayStart(Date.now());
+  const trail = {};
+  if (typeof value !== "object" || value === null) return trail;
+  for (const [symbol, samples] of Object.entries(value)) {
+    try { RH.normalizeSymbol(symbol); } catch { continue; }
+    if (!Array.isArray(samples)) continue;
+    const clean = samples
+      .filter((s) => Number.isFinite(s?.t) && Number.isFinite(s?.close) && s.close > 0 && s.t >= since)
+      .slice(-2000);
+    if (clean.length) trail[symbol] = clean;
+  }
+  return trail;
+}
+
+/** Binary search for the candle closest in time to `targetT` (candles are sorted). */
+function nearestCandleIndex(candles, targetT) {
+  let lo = 0;
+  let hi = candles.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (candles[mid].t < targetT) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0 && Math.abs(candles[lo - 1].t - targetT) <= Math.abs(candles[lo].t - targetT)) {
+    return lo - 1;
+  }
+  return lo;
+}
+
+/** Build reusable geometry + immutable native GPUI `Path` handles for a series. */
+function compilePlot(candles, baseline, { fill, separators = false, xDomain = null }) {
+  const geom = RH.chartGeometry(candles, baseline, { separators, xDomain });
+  if (!geom) return null;
+  const refPath = geom.reference !== null
+    ? PathBuilder.stroke(1).dash_array([3, 3]).move_to("0%", `${geom.reference}%`).line_to("100%", `${geom.reference}%`).build()
+    : null;
+  const sepPaths = geom.separators.map((sx) =>
+    PathBuilder.stroke(1).dash_array([2, 3]).move_to(`${sx}%`, "0%").line_to(`${sx}%`, "100%").build());
+  let fillPath = null;
+  if (fill) {
+    const firstX = geom.points[0][0];
+    const lastX = geom.points[geom.points.length - 1][0];
+    let area = PathBuilder.fill().move_to(`${firstX}%`, "100%");
+    for (let i = 0; i < geom.points.length; i++) {
+      area = area.line_to(`${geom.points[i][0]}%`, `${geom.points[i][1]}%`);
+    }
+    fillPath = area.line_to(`${lastX}%`, "100%").close().build();
+  }
+  let line = PathBuilder.stroke(fill ? 2 : 1.25);
+  for (let i = 0; i < geom.points.length; i++) {
+    const [x, y] = geom.points[i];
+    line = i ? line.line_to(`${x}%`, `${y}%`) : line.move_to(`${x}%`, `${y}%`);
+  }
+  return { geom, refPath, sepPaths, fillPath, linePath: line.build() };
+}
+
+export default class Stocks extends View {
+  init(_props, cx) {
+    this.prefs = readPrefs(shared(STORE));
+    this.quotes = {};
+    this.errors = {};
+    this.names = {};
+    this.sparks = {};
+    // Live-price samples per symbol, appended to the frozen overnight candles.
+    this.liveTrail = readTrail(shared(TRAIL_STORE));
+    this.quotesLoading = false;
+    this.lastQuoteFetch = 0;
+    this.lastSparkFetch = 0;
+    this.message = "";
+    // Chart view state (null: the watchlist shows).
+    this.selected = null;
+    this.range = "1D";
+    this.chart = null; // { symbol, range, candles }
+    this.chartLoading = false;
+    this.chartError = "";
+    this.hoverIndex = null; // hovered candle in the open chart
+    // Add-ticker field.
+    this.typed = "";
+    this.notice = "";
+    this.error = "";
+    this.inputFocused = false;
+    this.input = InputState.new({ placeholder: "Add a ticker: VOO, NVDA, BRK.B" });
+    this.input.on("change", () => { this.typed = this.input.value(); });
+    this.input.on("submit", (_e, cx) => this.add(cx));
+    this.input.on("focus", (_e, cx) => { this.inputFocused = true; cx.notify(); });
+    this.input.on("blur", (_e, cx) => { this.inputFocused = false; cx.notify(); });
+
+    cx.timer.every(LIVE_SAMPLE_MS, (cx) => this.refreshQuotes(cx));
+    this.refreshQuotes(cx);
+    // `stocks.refresh` and `stocks.pause` (palette entries; bindable in keys.json).
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand();
+        if (command === "refresh") this.refreshQuotes(cx, { force: true });
+        else if (command === "pause") this.act(cx, () => this.togglePause());
+        cx.notify();
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------ state
+
+  sync() {
+    const prefs = readPrefs(shared(STORE));
+    if (JSON.stringify(prefs) === JSON.stringify(this.prefs)) return;
+    this.prefs = prefs;
+    const keep = new Set(prefs.symbols);
+    for (const record of [this.quotes, this.errors, this.names, this.sparks, this.liveTrail]) {
+      for (const key of Object.keys(record)) if (!keep.has(key)) delete record[key];
+    }
+    if (this.selected && !keep.has(this.selected)) {
+      this.selected = null;
+      this.chart = null;
+    }
+  }
+
+  act(cx, action) {
+    this.error = "";
+    try { this.notice = action() ?? ""; } catch (cause) {
+      this.notice = "";
+      this.error = cause instanceof Error ? cause.message : "Could not save the watchlist.";
+    }
+    cx.notify();
+  }
+
+  edit(change) {
+    const prefs = readPrefs(shared(STORE));
+    const message = change(prefs);
+    setShared(STORE, prefs);
+    this.prefs = prefs;
+    return message;
+  }
+
+  add(cx) {
+    this.act(cx, () => {
+      const message = this.edit((p) => {
+        const symbol = RH.normalizeSymbol(this.typed);
+        if (p.symbols.includes(symbol)) return `${symbol} is already on your watchlist.`;
+        p.symbols.push(symbol);
+        return `Added ${symbol}.`;
+      });
+      this.input.set_value("");
+      this.typed = "";
+      this.refreshQuotes(cx, { force: true });
+      return message;
+    });
+  }
+
+  remove(cx, symbol) {
+    this.act(cx, () => this.edit((p) => {
+      if (!p.symbols.includes(symbol)) return `${symbol} is not on your watchlist.`;
+      p.symbols = p.symbols.filter((s) => s !== symbol);
+      return `Removed ${symbol}.`;
+    }));
+  }
+
+  togglePause() {
+    return this.edit((p) => {
+      p.paused = !p.paused;
+      return p.paused ? "Automatic refresh paused." : "Automatic refresh resumed.";
+    });
+  }
+
+  select(cx, symbol) {
+    this.selected = symbol;
+    this.chart = null;
+    this.chartError = "";
+    this.hoverIndex = null;
+    this.fetchChart(cx);
+  }
+
+  setRange(cx, range) {
+    if (range === this.range) return;
+    this.range = range;
+    this.hoverIndex = null;
+    this.fetchChart(cx);
+  }
+
+  back(cx) {
+    this.selected = null;
+    this.chart = null;
+    this.hoverIndex = null;
+    cx.notify();
+  }
+
+  // Sample the live quote during the overnight session; overnight candles
+  // freeze, so these points are what make the chart track the real price.
+  recordLive(symbol) {
+    if (RH.sessionBucket(Date.now()) !== "overnight") return;
+    const live = RH.currentPrice(this.quotes[symbol]);
+    if (!Number.isFinite(live) || live <= 0) return;
+    const since = RH.tradingDayStart(Date.now());
+    const trail = (this.liveTrail[symbol] = (this.liveTrail[symbol] ?? []).filter((s) => s.t >= since));
+    trail.push({ t: Date.now(), close: live });
+    if (trail.length > 2000) trail.shift();
+  }
+
+  mergeLive(candles, symbol) {
+    return RH.appendLive(candles, this.liveTrail[symbol]);
+  }
+
+  // ------------------------------------------------------------------ network
+
+  refreshQuotes(cx, { force = false } = {}) {
+    if (this.quotesLoading) return;
+    if (!force && this.prefs.paused) return;
+    if (!force && appWindow()?.visible === false) return; // pause while hidden
+    // Overnight the quote is the only moving data: sample it every 15s.
+    // Otherwise the regular 60s cadence is enough (candles track the tape).
+    if (!force && RH.sessionBucket(Date.now()) !== "overnight"
+        && Date.now() - this.lastQuoteFetch < QUOTE_INTERVAL_MS) return;
+    const symbols = this.prefs.symbols;
+    if (!symbols.length) return;
+    this.quotesLoading = true;
+    this.lastQuoteFetch = Date.now();
+    cx.spawn(async (cx) => {
+      try {
+        this.message = "";
+        const quotes = await RH.getQuotes(symbols);
+        const now = Date.now();
+        for (const symbol of symbols) {
+          if (quotes[symbol]) {
+            this.quotes[symbol] = quotes[symbol];
+            this.recordLive(symbol);
+            if (this.sparks[symbol]?.length) {
+              this.sparks[symbol] = this.mergeLive(RH.trimForSession(this.sparks[symbol], "1D", now), symbol);
+            }
+            delete this.errors[symbol];
+          } else this.errors[symbol] = "Robinhood returned no quote.";
+        }
+        setShared(TRAIL_STORE, this.liveTrail);
+        // Extend the open chart's line with the fresh sample between candle refetches,
+        // and trim across the 00:01 AM ET boundary so 1D resets promptly.
+        if (this.selected && this.range === "1D" && this.chart?.symbol === this.selected) {
+          this.chart.candles = this.mergeLive(RH.trimForSession(this.chart.candles, "1D", now), this.selected);
+        }
+      } catch (cause) {
+        this.message = cause instanceof Error ? cause.message : "Could not reach Robinhood.";
+      }
+      cx.notify();
+      // Sparklines and names refetch on the slower cadence; a failure leaves the last line.
+      if (force || Date.now() - this.lastSparkFetch >= QUOTE_INTERVAL_MS) {
+        this.lastSparkFetch = Date.now();
+        for (const symbol of symbols) {
+          try {
+            if (!this.names[symbol]) this.names[symbol] = (await RH.getInstrument(symbol)).name;
+            const candles = await RH.getHistoricals(symbol, "1D");
+            if (this.quotes[symbol]) {
+              this.quotes[symbol].previousClose = RH.previousCloseFor(symbol, this.quotes[symbol]);
+            }
+            this.sparks[symbol] = this.mergeLive(RH.trimForSession(candles, "1D", Date.now()), symbol);
+            delete this.errors[symbol];
+          } catch (cause) {
+            if (!this.quotes[symbol]) {
+              this.errors[symbol] = cause instanceof Error ? cause.message : "Unavailable.";
+            }
+          }
+          cx.notify();
+          await cx.sleep(SPARK_SPACING_MS);
+        }
+        // The open 1D chart rides the same refresh.
+        if (this.selected && this.range === "1D") this.fetchChart(cx, { quiet: true });
+      }
+      this.quotesLoading = false;
+      cx.notify();
+    });
+  }
+
+  fetchChart(cx, { quiet = false } = {}) {
+    if (!this.selected) return;
+    const symbol = this.selected;
+    const range = this.range;
+    if (!quiet) {
+      this.chartLoading = true;
+      this.chartError = "";
+      this.hoverIndex = null;
+      cx.notify();
+    }
+    cx.spawn(async (cx) => {
+      try {
+        const fetched = await RH.getHistoricals(symbol, range);
+        if (range === "1D" && this.quotes[symbol]) {
+          this.quotes[symbol].previousClose = RH.previousCloseFor(symbol, this.quotes[symbol]);
+        }
+        let candles = RH.trimForSession(fetched, range, Date.now());
+        if (range === "1D") candles = this.mergeLive(candles, symbol);
+        if (this.selected !== symbol || this.range !== range) return; // stale answer
+        this.chart = { symbol, range, candles };
+        this.chartError = "";
+      } catch (cause) {
+        if (this.selected !== symbol || this.range !== range) return;
+        this.chart = null;
+        this.chartError = cause instanceof Error ? cause.message : "Could not load the chart.";
+      } finally {
+        this.chartLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  // ------------------------------------------------------------------ drawing
+
+  changeColor(t, change) {
+    return change === null || change === undefined || !Number.isFinite(change)
+      ? t.dim : change >= 0 ? up(t) : down(t);
+  }
+
+  // Pointer over the big chart: fraction across the box (0-1) or null on exit.
+  hoverChart(fraction, cx) {
+    const chart = this.chart;
+    if (!chart || chart.symbol !== this.selected || chart.range !== this.range) return;
+    const count = chart.candles.length;
+    let index = null;
+    if (fraction !== null) {
+      if (this.chartDomain) {
+        // Fixed session axis: map the fraction to a time, then the nearest candle.
+        const t = this.chartDomain.t0 + fraction * (this.chartDomain.t1 - this.chartDomain.t0);
+        let best = 0;
+        let distance = Infinity;
+        chart.candles.forEach((c, i) => {
+          const d = Math.abs(c.t - t);
+          if (d < distance) { distance = d; best = i; }
+        });
+        index = best;
+      } else {
+        index = Math.max(0, Math.min(count - 1, Math.round(fraction * (count - 1))));
+      }
+    }
+    if (index !== this.hoverIndex) {
+      this.hoverIndex = index;
+      cx.notify();
+    }
+  }
+
+  // The line scaled to its box; the baseline is a dashed rule, 1D adds dashed
+  // session separators at 9:30 and 16:00 ET. All coordinates are percentages.
+  // `hoverPoint` ([x%, y%]) draws a crosshair and dot; `onHover` makes the box
+  // report pointer fractions.
+  chartBox(t, geom, color, { height, fill, hoverPoint = null, onHover = null }) {
+    const box = div().relative().flex_none().w_full().h(height);
+    if (onHover) {
+      box.on_mouse_move((e, cx) => {
+        if (!e.local_position || !e.bounds?.width) return;
+        onHover(Math.min(1, Math.max(0, e.local_position.x / e.bounds.width)), cx);
+      });
+      box.on_hover((hovered, cx) => { if (!hovered) onHover(null, cx); });
+    }
+    if (!geom) return box;
+    const layer = (path, paint) => window.paint_path(path, paint).absolute().top(0).left(0).size_full();
+    let out = box;
+    if (geom.reference !== null) {
+      out = out.child(layer(
+        PathBuilder.stroke(1).dash_array([3, 3]).move_to("0%", `${geom.reference}%`).line_to("100%", `${geom.reference}%`).build(),
+        t.border));
+    }
+    for (const sx of geom.separators) {
+      out = out.child(layer(
+        PathBuilder.stroke(1).dash_array([2, 3]).move_to(`${sx}%`, "0%").line_to(`${sx}%`, "100%").build(),
+        t.border));
+    }
+    if (fill) {
+      const firstX = geom.points[0][0];
+      const lastX = geom.points[geom.points.length - 1][0];
+      let area = PathBuilder.fill().move_to(`${firstX}%`, "100%");
+      for (const [x, y] of geom.points) area = area.line_to(`${x}%`, `${y}%`);
+      // Close under the last published point, not the box edge: with a fixed
+      // session domain the line stops mid-chart and the fill must too.
+      out = out.child(layer(area.line_to(`${lastX}%`, "100%").close().build(), Background.solid(color).opacity(0.16)));
+    }
+    let line = PathBuilder.stroke(fill ? 2 : 1.25);
+    geom.points.forEach(([x, y], i) => { line = i ? line.line_to(`${x}%`, `${y}%`) : line.move_to(`${x}%`, `${y}%`); });
+    out = out.child(layer(line.build(), color));
+    if (hoverPoint) {
+      out = out.child(layer(
+        PathBuilder.stroke(1).dash_array([2, 3]).move_to(`${hoverPoint[0]}%`, "0%").line_to(`${hoverPoint[0]}%`, "100%").build(),
+        t.dim));
+      out = out.child(div().absolute().flex_none().w(9).h(9).rounded_full().bg(color).border_1().border_color(t.chrome)
+        .left(`${hoverPoint[0]}%`).top(`${hoverPoint[1]}%`).ml(-5).mt(-5));
+    }
+    return out;
+  }
+
+  button(t, id, label, onClick) {
+    return h_flex().id(id).flex_none().h(22).px(8).items_center().rounded(5).border_1().border_color(t.border)
+      .text_size(11).text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .on_click((_e, cx) => onClick(cx)).child(label);
+  }
+
+  // ------------------------------------------------------------------ views
+
+  render() {
+    const t = theme();
+    this.sync();
+    const root = v_flex().id("stocks").size_full().bg(t.chrome).text_color(t.foreground).text_size(12.5);
+    return this.selected ? this.detail(root, t) : this.panel(root, t);
+  }
+
+  panel(root, t) {
+    const { paused, symbols } = this.prefs;
+    const statusColor = paused ? t.blocked : this.quotesLoading ? t.working : t.done;
+    const status = paused ? "Auto-refresh paused"
+      : this.quotesLoading ? "Refreshing quotes…"
+      : RH.sessionBucket(Date.now()) === "overnight"
+      ? `Live overnight · sampling every ${LIVE_SAMPLE_MS / 1000}s`
+      : `Auto-refresh every ${QUOTE_INTERVAL_MS / 1000}s`;
+
+    const header = v_flex().flex_none().px(12).pt(12).gap(6)
+      .child(h_flex().items_center().gap(7)
+        .child(image(LOGO).flex_none().w(18).h(18).rounded(5))
+        .child(div().flex_none().text_size(13.5).font_semibold().child("Stocks"))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
+          .child(`${symbols.length} ${symbols.length === 1 ? "ticker" : "tickers"}`))
+        .child(this.button(t, "stocks-refresh", "Refresh", (cx) => this.refreshQuotes(cx, { force: true })))
+        .child(this.button(t, "stocks-pause", paused ? "Resume" : "Pause", (cx) => this.act(cx, () => this.togglePause()))))
+      .child(h_flex().items_center().gap(6)
+        .child(div().flex_none().w(6).h(6).rounded_full().bg(statusColor)
+          .when(this.quotesLoading, (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
+        .child(div().text_size(11.5).text_color(statusColor).child(status)));
+
+    const field = v_flex().flex_none().px(12).pt(10).gap(6)
+      .child(Input.new(this.input).h(30).px(8).rounded(6).border_1()
+        .border_color(this.inputFocused ? t.accent : t.input).bg(t.background).text_size(12).text_color(t.foreground))
+      .when(Boolean(this.error), (el) => el.child(div().text_size(11.5).text_color(down(t)).child(this.error)))
+      .when(!this.error && Boolean(this.notice), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(this.notice)))
+      .when(Boolean(this.message), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(this.message)));
+
+    const rows = symbols.map((symbol) => {
+      const quote = this.quotes[symbol];
+      const failed = this.errors[symbol];
+      const rowPrice = quote ? (RH.currentPrice(quote) ?? quote.price) : null;
+      const change = rowPrice && quote?.previousClose
+        ? (rowPrice - quote.previousClose) / quote.previousClose * 100 : null;
+      const color = this.changeColor(t, change);
+      const spark = this.sparks[symbol];
+      const sparkWindow = RH.sessionWindow1D(Date.now(), spark); // 24h day from 12:01 AM ET
+      const geom = spark ? RH.chartGeometry(spark, quote?.previousClose ?? null, { xDomain: sparkWindow }) : null;
+      return h_flex().pl(12).pr(10).gap(6).items_center().hover((s) => s.bg(t.hover))
+        .child(v_flex().id(`stocks-row-${symbol}`).flex_1().min_w(0).py(7).gap(3).cursor_pointer()
+          .on_click((_e, cx) => this.select(cx, symbol))
+          .child(h_flex().gap(10).items_center()
+            .child(v_flex().flex_1().min_w(0).gap(1)
+              .child(div().font_semibold().truncate().child(symbol))
+              .child(div().text_size(11).text_color(t.dim).truncate().child(this.names[symbol] ?? "")))
+            .when(Boolean(geom), (el) => el.child(this.chartBox(t, geom, color, { height: 22, fill: false }).w(56).flex_none()))
+            .child(v_flex().flex_none().w(92).gap(1)
+              .child(div().text_right().text_color(quote && !failed ? t.foreground : t.dim)
+                .child(rowPrice ? RH.formatPrice(rowPrice) : failed ? "Unavailable" : "Waiting…"))
+              .child(div().text_right().text_size(11).text_color(color).child(RH.formatPercent(change)))))
+          .when(Boolean(failed), (el) => el.child(div().text_size(11).text_color(t.blocked)
+            .child(`${quote ? "Cached quote · " : ""}${failed}`))))
+        .child(div().id(`stocks-remove-${symbol}`).flex_none().w(14).text_right().text_color(t.dim).cursor_pointer()
+          .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.remove(cx, symbol))
+          .child("×"));
+    });
+
+    const list = v_flex().id("stocks-list").flex_1().min_h(0).pt(8).overflow_y_scrollbar()
+      .when(!symbols.length, (el) => el.child(div().px(12).py(6).text_color(t.dim)
+        .child("Your watchlist is empty. Add a ticker above.")))
+      .children(rows);
+
+    const footer = v_flex().flex_none().px(12).py(10).border_t(1).border_color(t.border)
+      .child(div().text_size(10.5).text_color(t.dim)
+        .child("Robinhood · 1D spans 24h, resets 12:01 AM ET"));
+
+    return root.child(header).child(field).child(list).child(footer);
+  }
+
+  detail(root, t) {
+    const symbol = this.selected;
+    const quote = this.quotes[symbol];
+    const name = this.names[symbol] ?? "";
+    const session = RH.sessionBucket(Date.now());
+    const sessionColor = session === "reg" ? up(t) : session === "closed" ? t.dim : t.working;
+    const candles = this.chart && this.chart.symbol === symbol && this.chart.range === this.range
+      ? this.chart.candles : null;
+    if (this.hoverIndex !== null && (!candles || this.hoverIndex >= candles.length)) this.hoverIndex = null;
+    const hovered = candles && this.hoverIndex !== null ? candles[this.hoverIndex] : null;
+    const baseline = candles ? RH.baselineFor(this.range, candles, quote) : (quote?.previousClose ?? null);
+    const last = candles?.length ? candles[candles.length - 1].close : (quote?.price ?? null);
+    const live = RH.currentPrice(quote);
+    // At the line's tip (or at rest) show the live quote: overnight candle
+    // closes lag real 24 Hour Market prints in Robinhood's feed.
+    const atTip = hovered && candles && this.hoverIndex === candles.length - 1;
+    const shown = hovered ? (atTip && live !== null ? live : hovered.close) : (live ?? last);
+    const change = shown !== null && baseline ? shown - baseline : null;
+    const percent = change !== null && baseline ? change / baseline * 100 : null;
+    const color = this.changeColor(t, percent);
+    const price = shown;
+    // 1D spans the full 24h window (12:01 AM -> 12:01 AM ET), so the line
+    // covers only what's been published so far today. 1W..ALL strip weekends
+    // and holidays and space trading bars evenly.
+    const domain = this.range === "1D" ? RH.sessionWindow1D(Date.now(), candles) : null;
+    this.chartDomain = candles ? domain : null;
+    const geom = candles ? RH.chartGeometry(candles, baseline, { separators: this.range === "1D", xDomain: domain }) : null;
+    const hoverPoint = geom && hovered ? geom.points[this.hoverIndex] : null;
+
+    const header = h_flex().flex_none().px(12).pt(12).items_center().gap(8)
+      .child(div().id("stocks-back").flex_none().w(20).text_size(15).text_color(t.dim).cursor_pointer()
+        .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.back(cx)).child("‹"))
+      .child(v_flex().flex_1().min_w(0).gap(1)
+        .child(div().text_size(14).font_semibold().truncate().child(symbol))
+        .when(Boolean(name), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(name))))
+      .child(h_flex().flex_none().gap(6).items_center().px(8).h(22).rounded(11).border_1().border_color(t.border)
+        .child(div().w(6).h(6).rounded_full().bg(sessionColor))
+        .child(div().text_size(11).text_color(sessionColor).child(RH.SESSION_LABELS[session])));
+
+    const baseLabel = hovered ? RH.formatAxisET(hovered.t, this.range)
+      : this.range === "1D" && baseline ? `Prev close ${RH.formatPrice(baseline)}` : null;
+    const priceBlock = v_flex().flex_none().px(12).pt(10).gap(2)
+      .child(h_flex().gap(10).items_end()
+        .child(div().text_size(26).font_semibold().child(price ? RH.formatPrice(price) : "—"))
+        .child(div().pb(4).text_size(12.5).font_semibold().text_color(color).child(RH.formatChange(change, percent))))
+      .child(div().text_size(11).text_color(t.dim)
+        .child(baseLabel ?? "—"));
+
+    const chartArea = v_flex().flex_none().px(12).pt(8).gap(4)
+      .when(Boolean(this.chartError), (el) => el.child(
+        div().h(170).flex().items_center().justify_center().text_size(11.5).text_color(down(t))
+          .child(this.chartError)))
+      .when(!this.chartError && !geom, (el) => el.child(
+        div().h(170).flex().items_center().justify_center().text_size(11.5).text_color(t.dim)
+          .child(this.chartLoading ? `Loading ${this.range}…` : "No prices for this range.")))
+      .when(Boolean(geom), (el) => el
+        .child(this.chartBox(t, geom, color, { height: 170, fill: true, hoverPoint, onHover: (f, cx) => this.hoverChart(f, cx) }))
+        .child(h_flex().text_size(10).text_color(t.dim)
+          .child(div().flex_1().child(RH.formatAxisET(domain ? domain.t0 : candles[0].t, this.range)))
+          .child(div().child(RH.formatAxisET(domain ? domain.t1 : candles[candles.length - 1].t, this.range)))));
+
+    const pills = h_flex().flex_none().px(12).pt(10).pb(2).gap(2)
+      .children(RH.RANGES.map((r) => {
+        const active = r === this.range;
+        return h_flex().id(`stocks-range-${r}`).flex_none().h(22).px(6).items_center().rounded(5)
+          .text_size(10.5).cursor_pointer()
+          .when(active, (el) => el.bg(t.raised).text_color(t.foreground).font_semibold())
+          .when(!active, (el) => el.text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)))
+          .on_click((_e, cx) => this.setRange(cx, r))
+          .child(r);
+      }));
+
+    const note = v_flex().flex_none().px(12).py(8)
+      .child(div().text_size(10.5).text_color(t.dim).child(
+        this.range === "1D"
+          ? "Robinhood · 24h activity, resets 12:01 AM ET"
+          : "Robinhood · trading days only · weekends & holidays removed"));
+
+    return root.child(header).child(priceBlock).child(chartArea).child(pills).child(note);
+  }
+}

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Full-bleed square mark. Platforms and CSS apply any rounding; do not bake a squircle or padding into this file. -->
+  <rect width="1024" height="1024" fill="#0B0F0B"/>
+  <!-- dashed baseline -->
+  <path d="M150 620 H874" fill="none" stroke="#3A443A" stroke-width="36" stroke-dasharray="52 40"/>
+  <!-- price line -->
+  <path
+    d="M150 700 L300 668 C340 660 360 700 400 690 L520 560 C550 528 580 540 610 520 L700 430 C730 402 770 420 800 380 L874 300"
+    fill="none"
+    stroke="#00C805"
+    stroke-width="72"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <circle cx="874" cy="300" r="40" fill="#00C805"/>
+</svg>
