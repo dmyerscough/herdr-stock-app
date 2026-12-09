@@ -195,9 +195,49 @@ ok(RH.formatAxisET(Date.UTC(2026, 11, 7, 14, 30), "1D") === "Dec 7 · 9:30 AM ES
 ok(RH.formatAxisET(Date.UTC(2026, 11, 8, 5, 0), "1M") === "Dec 8", "date-only captions stay date-only");
 
 // --- live API
-const inst = await RH.getInstrument("voo");
-ok(inst.id.length === 36 && inst.name.includes("Vanguard"), "instrument lookup", JSON.stringify(inst));
+const [p1, p2] = await Promise.all([RH.getInstrument("voo"), RH.getInstrument("VOO")]);
+const inst = p1;
+ok(p1 === p2 && inst.id.length === 36 && inst.name.includes("Vanguard"), "instrument lookup + inflight dedup", JSON.stringify(inst));
 ok(inst.listDate === "2010-09-09", "VOO list_date", inst.listDate);
+
+const batchInst = await RH.getInstruments(["voo", "NVDA", "BRK.B"]);
+ok(
+  Boolean(batchInst.VOO?.name && batchInst.VOO?.listDate)
+    && Boolean(batchInst.NVDA?.name && batchInst.NVDA?.listDate)
+    && Boolean(batchInst["BRK.B"]?.name && batchInst["BRK.B"]?.listDate),
+  "batch instruments (VOO, NVDA, BRK.B) with names and listDate",
+  JSON.stringify(batchInst),
+);
+
+const starter = ["VOO", "NVDA", "AAPL", "MSFT", "AMZN", "TSLA"];
+const batchHist = await RH.getHistoricalsBatch(starter, "1D");
+ok(
+  starter.every((s) => Array.isArray(batchHist[s]) && batchHist[s].length > 10),
+  "batch 1D historicals returns candles for all 6 starter symbols",
+  JSON.stringify(Object.fromEntries(starter.map((s) => [s, batchHist[s]?.length ?? 0]))),
+);
+ok(
+  starter.every((s) => RH.previousCloseFor(s, null) > 0),
+  "batch 1D historicals populates previousCloseFor",
+  JSON.stringify(Object.fromEntries(starter.map((s) => [s, RH.previousCloseFor(s, null)]))),
+);
+
+const mixedHist = await RH.getHistoricalsBatch(["VOO", "NOPEXYZ", "NVDA"], "1D");
+ok(
+  mixedHist.VOO?.length > 10 && mixedHist.NVDA?.length > 10 && !("NOPEXYZ" in mixedHist),
+  "batch historicals succeeds for valid symbols and omits invalid NOPEXYZ",
+  JSON.stringify(Object.keys(mixedHist)),
+);
+
+const [parQuotes, parInst, parHist] = await Promise.all([
+  RH.getQuotes(starter),
+  RH.getInstruments(starter),
+  RH.getHistoricalsBatch(starter, "1D"),
+]);
+ok(
+  starter.every((s) => parQuotes[s]?.price > 0 && parInst[s]?.name && parHist[s]?.length > 10),
+  "parallel Promise.all quotes + instruments + 1D historicals",
+);
 
 const quotes = await RH.getQuotes(["VOO", "NVDA"]);
 ok(quotes.VOO?.price > 0 && quotes.NVDA?.price > 0, "batch quotes");
@@ -206,7 +246,10 @@ ok(quotes.VOO?.previousClose > 0, "previous close present");
 for (const range of RH.RANGES) {
   const candles = await RH.getHistoricals("VOO", range);
   const buckets = {};
-  for (const c of candles) buckets[c.bucket] = (buckets[c.bucket] ?? 0) + 1;
+  for (const c of candles) {
+    const b = RH.sessionBucket(c.t);
+    buckets[b] = (buckets[b] ?? 0) + 1;
+  }
   ok(candles.length > 10, `${range}: ${candles.length} candles`, JSON.stringify(buckets));
   if (range === "1D") {
     ok(buckets.reg > 0 && buckets.pre > 0, "1D has pre + regular", JSON.stringify(buckets));
@@ -229,7 +272,10 @@ const candles = await RH.getHistoricals("VOO", "1D");
 const quote = quotes.VOO;
 const baseline = RH.baselineFor("1D", candles, quote);
 ok(baseline === quote.previousClose, "1D baseline is previous close");
-const geom = RH.chartGeometry(candles, baseline, { separators: true });
+const geom = RH.chartGeometry(candles, baseline, {
+  separators: true,
+  xDomain: RH.sessionWindow1D(Date.now(), candles),
+});
 ok(geom.points.length === candles.length, "geometry has one point per candle");
 ok(geom.reference >= 0 && geom.reference <= 100, "baseline inside the box", String(geom.reference));
 ok(geom.separators.length === 2 && geom.separators[0] < geom.separators[1], "1D session separators", geom.separators.join(","));

@@ -4,9 +4,14 @@
 //
 // Verified against api.robinhood.com on 2026-12-08:
 //   GET /instruments/?symbol=<SYM>      -> { results: [{ id, symbol, simple_name, list_date }] }
+//   GET /instruments/?symbols=A,B       -> { results: [{ id, symbol, simple_name, list_date }, ...] }
 //   GET /quotes/?symbols=A,B            -> { results: [{ symbol, last_trade_price,
 //                                          last_extended_hours_trade_price, previous_close }] }
 //   GET /marketdata/historicals/<id>/?span=&interval=&bounds=
+//   GET /marketdata/historicals/?symbols=A,B&span=&interval=&bounds=
+//     Batch historicals return { results: [{ symbol, previous_close_price, historicals: [...] }] }
+//     for up to 75 symbols per request (chunked at MAX_BATCH_SYMBOLS = 50); invalid symbols return
+//     empty entries without failing valid symbols.
 //     span:     day | week | month | 3month | year | 5year | all   ("ytd" does NOT exist)
 //     interval: 5minute | 10minute | hour | day | week | month (month: span=all only)
 //     bounds:   regular | trading | extended | 24_5 | 24_7
@@ -21,6 +26,7 @@ export const RANGES = ["1D", "1W", "1M", "3M", "YTD", "1Y", "5Y", "ALL"];
 
 const API = "https://api.robinhood.com";
 const HEADERS = { "User-Agent": "herdr-stocks/0.1.0", Accept: "application/json" };
+const MAX_BATCH_SYMBOLS = 50;
 
 // Primary request per tab, then fallbacks when Robinhood rejects a combo
 // with HTTP 400 (bounds/interval validity has shifted before).
@@ -54,6 +60,27 @@ export function normalizeSymbol(input) {
   return symbol;
 }
 
+function uniqueSymbols(symbols) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of symbols) {
+    const sym = normalizeSymbol(raw);
+    if (!seen.has(sym)) {
+      seen.add(sym);
+      out.push(sym);
+    }
+  }
+  return out;
+}
+
+function chunkSymbols(symbols, size = MAX_BATCH_SYMBOLS) {
+  const chunks = [];
+  for (let i = 0; i < symbols.length; i += size) {
+    chunks.push(symbols.slice(i, i + size));
+  }
+  return chunks;
+}
+
 async function getJson(url) {
   let response;
   try {
@@ -73,6 +100,7 @@ async function getJson(url) {
 }
 
 const instruments = new Map();
+const inflightInstruments = new Map();
 // `bounds=24_5` historicals roll `previous_close_price` to the just-completed
 // session at midnight ET, whereas `/quotes/` `previous_close` lags on the
 // prior day until 4 AM pre-market (making overnight gains read against two
@@ -84,22 +112,92 @@ export function previousCloseFor(symbol, quote) {
   return dayPrevCloses.get(symbol) ?? quote?.previousClose ?? null;
 }
 
-export async function getInstrument(symbol) {
-  symbol = normalizeSymbol(symbol);
-  if (instruments.has(symbol)) return instruments.get(symbol);
-  const body = await getJson(`${API}/instruments/?symbol=${encodeURIComponent(symbol)}`);
-  const row = Array.isArray(body?.results) ? body.results[0] : null;
-  if (!row?.id) throw new RobinhoodError(`Robinhood has no ticker ${symbol}.`);
-  const instrument = {
+function toInstrument(row, fallbackSymbol = "") {
+  const symbol = typeof row.symbol === "string" && row.symbol ? row.symbol : fallbackSymbol;
+  return {
     id: row.id,
-    symbol: typeof row.symbol === "string" ? row.symbol : symbol,
+    symbol,
     name: typeof row.simple_name === "string" && row.simple_name ? row.simple_name
       : typeof row.name === "string" && row.name ? row.name : symbol,
     listDate: typeof row.list_date === "string" ? row.list_date : null,
   };
-  instruments.set(symbol, instrument);
-  instruments.set(instrument.symbol, instrument);
+}
+
+export async function getInstrument(symbol) {
+  symbol = normalizeSymbol(symbol);
+  if (instruments.has(symbol)) return instruments.get(symbol);
+  let pending = inflightInstruments.get(symbol);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const body = await getJson(`${API}/instruments/?symbol=${encodeURIComponent(symbol)}`);
+        const row = Array.isArray(body?.results) ? body.results[0] : null;
+        if (!row?.id) return {};
+        const instrument = toInstrument(row, symbol);
+        instruments.set(symbol, instrument);
+        instruments.set(instrument.symbol, instrument);
+        return { [symbol]: instrument, [instrument.symbol]: instrument };
+      } finally {
+        if (inflightInstruments.get(symbol) === pending) inflightInstruments.delete(symbol);
+      }
+    })();
+    inflightInstruments.set(symbol, pending);
+  }
+  const found = await pending;
+  const instrument = found[symbol] ?? instruments.get(symbol);
+  if (!instrument) throw new RobinhoodError(`Robinhood has no ticker ${symbol}.`);
   return instrument;
+}
+
+/** Instruments for many symbols in parallel batches. Keyed by symbol. */
+export async function getInstruments(symbols) {
+  const wanted = uniqueSymbols(symbols);
+  if (!wanted.length) return {};
+  const out = {};
+  const tasks = [];
+  const missing = [];
+  for (const sym of wanted) {
+    if (instruments.has(sym)) {
+      out[sym] = instruments.get(sym);
+    } else if (inflightInstruments.has(sym)) {
+      tasks.push(inflightInstruments.get(sym).then((found) => {
+        const inst = found[sym] ?? instruments.get(sym);
+        if (inst) out[sym] = inst;
+      }));
+    } else {
+      missing.push(sym);
+    }
+  }
+  for (const chunk of chunkSymbols(missing)) {
+    const batchPromise = (async () => {
+      try {
+        const body = await getJson(`${API}/instruments/?symbols=${encodeURIComponent(chunk.join(","))}`);
+        const found = {};
+        for (const row of Array.isArray(body?.results) ? body.results : []) {
+          if (!row?.id) continue;
+          const inst = toInstrument(row);
+          if (!inst.symbol) continue;
+          instruments.set(inst.symbol, inst);
+          found[inst.symbol] = inst;
+        }
+        for (const sym of chunk) {
+          if (found[sym]) {
+            instruments.set(sym, found[sym]);
+            out[sym] = found[sym];
+          }
+        }
+        return found;
+      } finally {
+        for (const sym of chunk) {
+          if (inflightInstruments.get(sym) === batchPromise) inflightInstruments.delete(sym);
+        }
+      }
+    })();
+    for (const sym of chunk) inflightInstruments.set(sym, batchPromise);
+    tasks.push(batchPromise);
+  }
+  if (tasks.length) await Promise.all(tasks);
+  return out;
 }
 
 const number = (value) => {
@@ -107,11 +205,10 @@ const number = (value) => {
   return Number.isFinite(n) && n > 0 ? n : null;
 };
 
-/** Quotes for many symbols in one request. Keyed by requested symbol. */
+/** Quotes for many symbols in parallel batches. Keyed by symbol. */
 export async function getQuotes(symbols) {
-  const wanted = symbols.map(normalizeSymbol);
+  const wanted = uniqueSymbols(symbols);
   if (!wanted.length) return {};
-  const body = await getJson(`${API}/quotes/?symbols=${encodeURIComponent(wanted.join(","))}`);
   // Venue timestamps carry nanoseconds, which QuickJS Date.parse may reject.
   const at = (s) => {
     if (typeof s !== "string") return null;
@@ -119,25 +216,28 @@ export async function getQuotes(symbols) {
     return Number.isFinite(parsed) ? parsed : null;
   };
   const quotes = {};
-  for (const row of Array.isArray(body?.results) ? body.results : []) {
-    if (!row?.symbol) continue;
-    const last = number(row.last_trade_price);
-    const extended = number(row.last_extended_hours_trade_price ?? row.last_non_reg_trade_price);
-    quotes[row.symbol] = {
-      symbol: row.symbol,
-      lastTrade: last,
-      lastTradeAt: at(row.venue_last_trade_time),
-      extended,
-      extendedAt: at(row.venue_last_non_reg_trade_time),
-      bid: number(row.bid_price),
-      ask: number(row.ask_price),
-      quotedAt: Math.max(at(row.venue_bid_time) ?? 0, at(row.venue_ask_time) ?? 0) || null,
-      // Session-blind default; prefer currentPrice() at render time.
-      price: extended ?? last,
-      // Carry `previous_close` from the fresh 1D feed when present (see dayPrevCloses).
-      previousClose: dayPrevCloses.get(row.symbol) ?? number(row.previous_close),
-    };
-  }
+  await Promise.all(chunkSymbols(wanted).map(async (chunk) => {
+    const body = await getJson(`${API}/quotes/?symbols=${encodeURIComponent(chunk.join(","))}`);
+    for (const row of Array.isArray(body?.results) ? body.results : []) {
+      if (!row?.symbol) continue;
+      const last = number(row.last_trade_price);
+      const extended = number(row.last_extended_hours_trade_price ?? row.last_non_reg_trade_price);
+      quotes[row.symbol] = {
+        symbol: row.symbol,
+        lastTrade: last,
+        lastTradeAt: at(row.venue_last_trade_time),
+        extended,
+        extendedAt: at(row.venue_last_non_reg_trade_time),
+        bid: number(row.bid_price),
+        ask: number(row.ask_price),
+        quotedAt: Math.max(at(row.venue_bid_time) ?? 0, at(row.venue_ask_time) ?? 0) || null,
+        // Session-blind default; prefer currentPrice() at render time.
+        price: extended ?? last,
+        // Carry `previous_close` from the fresh 1D feed when present (see dayPrevCloses).
+        previousClose: dayPrevCloses.get(row.symbol) ?? number(row.previous_close),
+      };
+    }
+  }));
   return quotes;
 }
 
@@ -414,12 +514,37 @@ export function stripNonTradingDays(candles, range) {
   });
 }
 
+function parseCandles(rows, interval, minT, checkTradingDay) {
+  if (!Array.isArray(rows) || !rows.length) return [];
+  const candles = [];
+  let prevT = -Infinity;
+  let sorted = true;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row) continue;
+    const close = number(row.close_price);
+    if (close === null) continue;
+    const t = parseBarTime(row.begins_at, interval);
+    if (!Number.isFinite(t) || t < minT) continue;
+    if (checkTradingDay) {
+      const p = etParts(t);
+      if (!isTradingDay(p.year, p.month, p.day)) continue;
+    }
+    if (t < prevT) sorted = false;
+    prevT = t;
+    candles.push({ t, close, interpolated: Boolean(row.interpolated) });
+  }
+  if (!sorted) candles.sort((a, b) => a.t - b.t);
+  return candles;
+}
+
 /**
  * Candles for a chart tab, oldest first: { t, close, interpolated }.
  * YTD is span=year trimmed to Jan 1 ET, exactly what the site does.
  */
 export async function getHistoricals(symbol, range) {
   if (!RANGES.includes(range)) throw new RobinhoodError(`Unknown range ${range}.`);
+  symbol = normalizeSymbol(symbol);
   const instrument = await getInstrument(symbol);
   const minT = range === "YTD" ? etToUtcMs(etParts(Date.now()).year, 1, 1, 0) : -Infinity;
   const checkTradingDay = range !== "1D" && range !== "5Y" && range !== "ALL";
@@ -436,25 +561,7 @@ export async function getHistoricals(symbol, range) {
           dayPrevCloses.set(instrument.symbol, prevClose);
         }
       }
-      const rows = Array.isArray(body?.historicals) ? body.historicals : [];
-      const candles = [];
-      let prevT = -Infinity;
-      let sorted = true;
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        const close = number(row.close_price);
-        if (close === null) continue;
-        const t = parseBarTime(row.begins_at, interval);
-        if (!Number.isFinite(t) || t < minT) continue;
-        if (checkTradingDay) {
-          const p = etParts(t);
-          if (!isTradingDay(p.year, p.month, p.day)) continue;
-        }
-        if (t < prevT) sorted = false;
-        prevT = t;
-        candles.push({ t, close, interpolated: Boolean(row.interpolated) });
-      }
-      if (!sorted) candles.sort((a, b) => a.t - b.t);
+      const candles = parseCandles(body?.historicals, interval, minT, checkTradingDay);
       if (!candles.length) throw new RobinhoodError("Robinhood returned no prices.");
       return candles;
     } catch (error) {
@@ -464,6 +571,54 @@ export async function getHistoricals(symbol, range) {
     }
   }
   throw lastError ?? new RobinhoodError("Robinhood returned no prices.");
+}
+
+/**
+ * Candles for many symbols in parallel batches: { [symbol]: candles }.
+ * Invalid or empty symbols are omitted rather than failing the batch.
+ */
+export async function getHistoricalsBatch(symbols, range = "1D") {
+  if (!RANGES.includes(range)) throw new RobinhoodError(`Unknown range ${range}.`);
+  const wanted = uniqueSymbols(symbols);
+  if (!wanted.length) return {};
+  const out = {};
+  if (range === "ALL") {
+    const settled = await Promise.allSettled(wanted.map(async (s) => [s, await getHistoricals(s, range)]));
+    for (const item of settled) {
+      if (item.status === "fulfilled") {
+        const [s, candles] = item.value;
+        if (candles.length) out[s] = candles;
+      }
+    }
+    return out;
+  }
+  const minT = range === "YTD" ? etToUtcMs(etParts(Date.now()).year, 1, 1, 0) : -Infinity;
+  const checkTradingDay = range !== "1D" && range !== "5Y" && range !== "ALL";
+  await Promise.all(chunkSymbols(wanted).map(async (chunk) => {
+    let lastError = null;
+    for (const [span, interval, bounds] of RANGE_REQUESTS[range]) {
+      const params = new URLSearchParams({ symbols: chunk.join(","), span, interval, bounds });
+      try {
+        const body = await getJson(`${API}/marketdata/historicals/?${params}`);
+        for (const item of Array.isArray(body?.results) ? body.results : []) {
+          if (!item?.symbol) continue;
+          if (range === "1D") {
+            const prevClose = number(item.previous_close_price);
+            if (prevClose) dayPrevCloses.set(item.symbol, prevClose);
+          }
+          const candles = parseCandles(item.historicals, interval, minT, checkTradingDay);
+          if (candles.length > 0) out[item.symbol] = candles;
+        }
+        return;
+      } catch (error) {
+        lastError = error;
+        if (error instanceof RobinhoodError && error.status === 400) continue; // next combo
+        throw error;
+      }
+    }
+    if (lastError) throw lastError;
+  }));
+  return out;
 }
 
 /**

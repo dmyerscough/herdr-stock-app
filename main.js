@@ -16,8 +16,6 @@ const TRAIL_STORE = "stocks.livetrail.v1";
 const STARTER = ["VOO", "NVDA", "AAPL", "MSFT", "AMZN", "TSLA"];
 const QUOTE_INTERVAL_MS = 60_000;
 const LIVE_SAMPLE_MS = 15_000;
-const SPARK_BATCH_SIZE = 3;
-const SPARK_SPACING_MS = 150;
 const LOGO = "mods/stocks/icon.svg";
 // Robinhood's up/down, through the theme so light and dark both read well.
 const up = (t) => t.ansi2;
@@ -120,9 +118,11 @@ export default class Stocks extends View {
     this.errors = {};
     this.names = {};
     this.sparks = {};
+    this.sparkPlots = {};
     // Live-price samples per symbol, appended to the frozen overnight candles.
     this.liveTrail = readTrail(shared(TRAIL_STORE));
     this.quotesLoading = false;
+    this.pendingForceRefresh = false;
     this.lastQuoteFetch = 0;
     this.lastSparkFetch = 0;
     this.message = "";
@@ -130,6 +130,9 @@ export default class Stocks extends View {
     this.selected = null;
     this.range = "1D";
     this.chart = null; // { symbol, range, candles }
+    this.chartPlot = null;
+    this.chartCache = new Map(); // "${symbol}:${range}" -> { candles, at }
+    this.chartReqId = 0;
     this.chartLoading = false;
     this.chartError = "";
     this.hoverIndex = null; // hovered candle in the open chart
@@ -160,16 +163,24 @@ export default class Stocks extends View {
   // ------------------------------------------------------------------ state
 
   sync() {
-    const prefs = readPrefs(shared(STORE));
-    if (JSON.stringify(prefs) === JSON.stringify(this.prefs)) return;
+    const raw = shared(STORE);
+    if (prefsMatch(raw, this.prefs)) return;
+    const prefs = readPrefs(raw);
     this.prefs = prefs;
     const keep = new Set(prefs.symbols);
-    for (const record of [this.quotes, this.errors, this.names, this.sparks, this.liveTrail]) {
+    for (const record of [this.quotes, this.errors, this.names, this.sparks, this.sparkPlots, this.liveTrail]) {
       for (const key of Object.keys(record)) if (!keep.has(key)) delete record[key];
+    }
+    for (const key of this.chartCache.keys()) {
+      const sep = key.indexOf(":");
+      const sym = sep >= 0 ? key.slice(0, sep) : key;
+      if (!keep.has(sym)) this.chartCache.delete(key);
     }
     if (this.selected && !keep.has(this.selected)) {
       this.selected = null;
       this.chart = null;
+      this.chartPlot = null;
+      this.hoverIndex = null;
     }
   }
 
@@ -222,22 +233,75 @@ export default class Stocks extends View {
 
   select(cx, symbol) {
     this.selected = symbol;
-    this.chart = null;
     this.chartError = "";
     this.hoverIndex = null;
-    this.fetchChart(cx);
+    this.openChart(cx);
   }
 
   setRange(cx, range) {
     if (range === this.range) return;
     this.range = range;
+    this.chartError = "";
     this.hoverIndex = null;
+    this.openChart(cx);
+  }
+
+  openChart(cx) {
+    const symbol = this.selected;
+    if (!symbol) return;
+    const range = this.range;
+    const now = Date.now();
+    if (range === "1D" && this.sparks[symbol]?.length) {
+      ++this.chartReqId;
+      const candles = this.mergeLive(RH.trimForSession(this.sparks[symbol], "1D", now), symbol);
+      this.sparks[symbol] = candles;
+      this.chart = { symbol, range: "1D", candles };
+      this.chartLoading = false;
+      cx.notify();
+      if (now - this.lastSparkFetch >= QUOTE_INTERVAL_MS) {
+        this.fetchChart(cx, { quiet: true });
+      } else if (!this.names[symbol]) {
+        this.ensureName(cx, symbol);
+      }
+      return;
+    }
+    const cached = this.chartCache.get(`${symbol}:${range}`);
+    if (cached?.candles?.length) {
+      ++this.chartReqId;
+      const candles = range === "1D"
+        ? this.mergeLive(RH.trimForSession(cached.candles, "1D", now), symbol)
+        : cached.candles;
+      this.chart = { symbol, range, candles };
+      this.chartLoading = false;
+      cx.notify();
+      if (now - cached.at >= QUOTE_INTERVAL_MS) {
+        this.fetchChart(cx, { quiet: true });
+      } else if (!this.names[symbol]) {
+        this.ensureName(cx, symbol);
+      }
+      return;
+    }
+    this.chart = null;
     this.fetchChart(cx);
   }
 
+  ensureName(cx, symbol) {
+    cx.spawn(async (cx) => {
+      try {
+        const inst = await RH.getInstrument(symbol);
+        if (inst?.name && this.prefs.symbols.includes(symbol)) {
+          this.names[symbol] = inst.name;
+          cx.notify();
+        }
+      } catch { /* best-effort header subtitle */ }
+    });
+  }
+
   back(cx) {
+    ++this.chartReqId;
     this.selected = null;
     this.chart = null;
+    this.chartLoading = false;
     this.hoverIndex = null;
     cx.notify();
   }
@@ -261,67 +325,131 @@ export default class Stocks extends View {
   // ------------------------------------------------------------------ network
 
   refreshQuotes(cx, { force = false } = {}) {
-    if (this.quotesLoading) return;
+    if (this.quotesLoading) {
+      if (force) this.pendingForceRefresh = true;
+      return;
+    }
     if (!force && this.prefs.paused) return;
     if (!force && appWindow()?.visible === false) return; // pause while hidden
     // Overnight the quote is the only moving data: sample it every 15s.
     // Otherwise the regular 60s cadence is enough (candles track the tape).
     if (!force && RH.sessionBucket(Date.now()) !== "overnight"
         && Date.now() - this.lastQuoteFetch < QUOTE_INTERVAL_MS) return;
-    const symbols = this.prefs.symbols;
+    const symbols = [...this.prefs.symbols];
     if (!symbols.length) return;
+    const missingNames = symbols.filter((s) => !this.names[s]);
+    const needSparks = force
+      || Date.now() - this.lastSparkFetch >= QUOTE_INTERVAL_MS
+      || symbols.some((s) => !this.sparks[s]?.length);
     this.quotesLoading = true;
     this.lastQuoteFetch = Date.now();
     cx.spawn(async (cx) => {
       try {
         this.message = "";
-        const quotes = await RH.getQuotes(symbols);
-        const now = Date.now();
-        for (const symbol of symbols) {
-          if (quotes[symbol]) {
+        const active = (s) => this.prefs.symbols.includes(s);
+        if (force && this.selected && this.range !== "1D") {
+          this.fetchChart(cx, { quiet: Boolean(this.chart) });
+        }
+        const quotesTask = RH.getQuotes(symbols).then((quotes) => {
+          const now = Date.now();
+          for (const symbol of symbols) {
+            if (!active(symbol) || !quotes[symbol]) continue;
+            quotes[symbol].previousClose = RH.previousCloseFor(symbol, quotes[symbol]);
             this.quotes[symbol] = quotes[symbol];
             this.recordLive(symbol);
             if (this.sparks[symbol]?.length) {
-              this.sparks[symbol] = this.mergeLive(RH.trimForSession(this.sparks[symbol], "1D", now), symbol);
+              const merged = this.mergeLive(RH.trimForSession(this.sparks[symbol], "1D", now), symbol);
+              this.sparks[symbol] = merged;
+              const cached1D = this.chartCache.get(`${symbol}:1D`);
+              if (cached1D) this.chartCache.set(`${symbol}:1D`, { candles: merged, at: cached1D.at });
             }
             delete this.errors[symbol];
-          } else this.errors[symbol] = "Robinhood returned no quote.";
-        }
-        setShared(TRAIL_STORE, this.liveTrail);
-        // Extend the open chart's line with the fresh sample between candle refetches,
-        // and trim across the 00:01 AM ET boundary so 1D resets promptly.
-        if (this.selected && this.range === "1D" && this.chart?.symbol === this.selected) {
-          this.chart.candles = this.mergeLive(RH.trimForSession(this.chart.candles, "1D", now), this.selected);
-        }
-      } catch (cause) {
-        this.message = cause instanceof Error ? cause.message : "Could not reach Robinhood.";
-      }
-      cx.notify();
-      // Sparklines and names refetch on the slower cadence; a failure leaves the last line.
-      if (force || Date.now() - this.lastSparkFetch >= QUOTE_INTERVAL_MS) {
-        this.lastSparkFetch = Date.now();
-        for (const symbol of symbols) {
-          try {
-            if (!this.names[symbol]) this.names[symbol] = (await RH.getInstrument(symbol)).name;
-            const candles = await RH.getHistoricals(symbol, "1D");
-            if (this.quotes[symbol]) {
-              this.quotes[symbol].previousClose = RH.previousCloseFor(symbol, this.quotes[symbol]);
-            }
-            this.sparks[symbol] = this.mergeLive(RH.trimForSession(candles, "1D", Date.now()), symbol);
-            delete this.errors[symbol];
-          } catch (cause) {
-            if (!this.quotes[symbol]) {
-              this.errors[symbol] = cause instanceof Error ? cause.message : "Unavailable.";
-            }
+          }
+          setShared(TRAIL_STORE, this.liveTrail);
+          // Extend the open chart's line with the fresh sample between candle refetches,
+          // and trim across the 00:01 AM ET boundary so 1D resets promptly.
+          if (this.selected && this.range === "1D" && this.chart?.symbol === this.selected && this.chart?.range === "1D") {
+            const candles = this.sparks[this.selected]
+              ?? this.mergeLive(RH.trimForSession(this.chart.candles, "1D", now), this.selected);
+            this.chart = { symbol: this.selected, range: "1D", candles };
           }
           cx.notify();
-          await cx.sleep(SPARK_SPACING_MS);
+          return quotes;
+        });
+
+        const namesTask = missingNames.length
+          ? RH.getInstruments(missingNames).then((found) => {
+            let changed = false;
+            for (const [sym, inst] of Object.entries(found)) {
+              if (active(sym) && inst?.name) {
+                this.names[sym] = inst.name;
+                changed = true;
+              }
+            }
+            if (changed) cx.notify();
+            return found;
+          })
+          : null;
+
+        const sparksTask = needSparks
+          ? RH.getHistoricalsBatch(symbols, "1D").then((batch) => {
+            const now = Date.now();
+            this.lastSparkFetch = now;
+            const since = RH.tradingDayStart(now);
+            let trailPruned = false;
+            for (const sym of symbols) {
+              if (!active(sym)) continue;
+              const candles = batch[sym];
+              if (!candles?.length) continue;
+              if (this.liveTrail[sym]?.length) {
+                this.liveTrail[sym] = RH.pruneLive(candles, this.liveTrail[sym], since);
+                if (!this.liveTrail[sym].length) delete this.liveTrail[sym];
+                trailPruned = true;
+              }
+              if (this.quotes[sym]) {
+                this.quotes[sym].previousClose = RH.previousCloseFor(sym, this.quotes[sym]);
+              }
+              const merged = this.mergeLive(RH.trimForSession(candles, "1D", now), sym);
+              this.sparks[sym] = merged;
+              this.chartCache.set(`${sym}:1D`, { candles: merged, at: now });
+              delete this.errors[sym];
+            }
+            if (trailPruned) setShared(TRAIL_STORE, this.liveTrail);
+            if (this.selected && this.range === "1D" && this.sparks[this.selected]?.length) {
+              this.chart = { symbol: this.selected, range: "1D", candles: this.sparks[this.selected] };
+              this.chartError = "";
+              this.chartLoading = false;
+            }
+            cx.notify();
+            return batch;
+          })
+          : null;
+
+        const [quotesRes, _namesRes, sparksRes] = await Promise.allSettled([quotesTask, namesTask, sparksTask]);
+        if (quotesRes.status === "rejected") {
+          const cause = quotesRes.reason;
+          this.message = cause instanceof Error ? cause.message : "Could not reach Robinhood.";
         }
-        // The open 1D chart rides the same refresh.
-        if (this.selected && this.range === "1D") this.fetchChart(cx, { quiet: true });
+        const freshQuotes = quotesRes.status === "fulfilled" ? quotesRes.value : null;
+        const freshSparks = needSparks && sparksRes.status === "fulfilled" ? sparksRes.value : null;
+        for (const symbol of symbols) {
+          if (!active(symbol)) continue;
+          const gotQuote = Boolean(freshQuotes?.[symbol]);
+          const gotSpark = Boolean(freshSparks?.[symbol]?.length);
+          if (gotQuote || gotSpark) {
+            delete this.errors[symbol];
+          } else if ((!this.quotes[symbol] && !this.sparks[symbol]?.length) || (freshQuotes && !gotQuote)) {
+            this.errors[symbol] = "Robinhood returned no quote.";
+          }
+        }
+      } finally {
+        this.quotesLoading = false;
+        if (this.pendingForceRefresh) {
+          this.pendingForceRefresh = false;
+          this.refreshQuotes(cx, { force: true });
+        }
+        cx.notify();
       }
-      this.quotesLoading = false;
-      cx.notify();
     });
   }
 
@@ -329,6 +457,7 @@ export default class Stocks extends View {
     if (!this.selected) return;
     const symbol = this.selected;
     const range = this.range;
+    const reqId = ++this.chartReqId;
     if (!quiet) {
       this.chartLoading = true;
       this.chartError = "";
@@ -337,22 +466,47 @@ export default class Stocks extends View {
     }
     cx.spawn(async (cx) => {
       try {
-        const fetched = await RH.getHistoricals(symbol, range);
-        if (range === "1D" && this.quotes[symbol]) {
-          this.quotes[symbol].previousClose = RH.previousCloseFor(symbol, this.quotes[symbol]);
+        const [fetched, inst] = await Promise.all([
+          RH.getHistoricals(symbol, range),
+          this.names[symbol] ? null : RH.getInstrument(symbol),
+        ]);
+        if (inst?.name && this.prefs.symbols.includes(symbol)) {
+          this.names[symbol] = inst.name;
         }
-        let candles = RH.trimForSession(fetched, range, Date.now());
+        const now = Date.now();
+        if (range === "1D") {
+          const since = RH.tradingDayStart(now);
+          if (this.liveTrail[symbol]?.length) {
+            this.liveTrail[symbol] = RH.pruneLive(fetched, this.liveTrail[symbol], since);
+            if (!this.liveTrail[symbol].length) delete this.liveTrail[symbol];
+          }
+          if (this.quotes[symbol]) {
+            this.quotes[symbol].previousClose = RH.previousCloseFor(symbol, this.quotes[symbol]);
+          }
+        }
+        let candles = RH.trimForSession(fetched, range, now);
         if (range === "1D") candles = this.mergeLive(candles, symbol);
-        if (this.selected !== symbol || this.range !== range) return; // stale answer
+        if (this.prefs.symbols.includes(symbol)) {
+          this.chartCache.set(`${symbol}:${range}`, { candles, at: now });
+          if (range === "1D") {
+            this.sparks[symbol] = candles;
+            delete this.errors[symbol];
+          }
+        }
+        if (reqId !== this.chartReqId || this.selected !== symbol || this.range !== range) return; // stale answer
         this.chart = { symbol, range, candles };
         this.chartError = "";
       } catch (cause) {
-        if (this.selected !== symbol || this.range !== range) return;
-        this.chart = null;
-        this.chartError = cause instanceof Error ? cause.message : "Could not load the chart.";
+        if (reqId !== this.chartReqId || this.selected !== symbol || this.range !== range) return;
+        if (!quiet || !this.chart || this.chart.symbol !== symbol || this.chart.range !== range) {
+          this.chart = null;
+          this.chartError = cause instanceof Error ? cause.message : "Could not load the chart.";
+        }
       } finally {
-        this.chartLoading = false;
-        cx.notify();
+        if (reqId === this.chartReqId && this.selected === symbol && this.range === range) {
+          this.chartLoading = false;
+          cx.notify();
+        }
       }
     });
   }
@@ -364,23 +518,46 @@ export default class Stocks extends View {
       ? t.dim : change >= 0 ? up(t) : down(t);
   }
 
+  sparkPlotFor(symbol, candles, baseline, xDomain) {
+    if (!candles?.length) return null;
+    const t0 = xDomain ? xDomain.t0 : null;
+    const cached = this.sparkPlots[symbol];
+    if (cached && cached.candles === candles && cached.baseline === baseline && cached.t0 === t0) {
+      return cached.plot;
+    }
+    const plot = compilePlot(candles, baseline, { fill: false, xDomain });
+    this.sparkPlots[symbol] = { candles, baseline, t0, plot };
+    return plot;
+  }
+
+  chartPlotFor(candles, baseline, range, domain) {
+    if (!candles?.length) return null;
+    const t0 = domain ? domain.t0 : null;
+    const cached = this.chartPlot;
+    if (cached && cached.candles === candles && cached.baseline === baseline
+        && cached.range === range && cached.t0 === t0) {
+      return cached.plot;
+    }
+    const plot = compilePlot(candles, baseline, {
+      fill: true,
+      separators: range === "1D",
+      xDomain: domain,
+    });
+    this.chartPlot = { candles, baseline, range, t0, plot };
+    return plot;
+  }
+
   // Pointer over the big chart: fraction across the box (0-1) or null on exit.
   hoverChart(fraction, cx) {
     const chart = this.chart;
-    if (!chart || chart.symbol !== this.selected || chart.range !== this.range) return;
+    if (!chart || chart.symbol !== this.selected || chart.range !== this.range || !chart.candles.length) return;
     const count = chart.candles.length;
     let index = null;
     if (fraction !== null) {
       if (this.chartDomain) {
         // Fixed session axis: map the fraction to a time, then the nearest candle.
         const t = this.chartDomain.t0 + fraction * (this.chartDomain.t1 - this.chartDomain.t0);
-        let best = 0;
-        let distance = Infinity;
-        chart.candles.forEach((c, i) => {
-          const d = Math.abs(c.t - t);
-          if (d < distance) { distance = d; best = i; }
-        });
-        index = best;
+        index = nearestCandleIndex(chart.candles, t);
       } else {
         index = Math.max(0, Math.min(count - 1, Math.round(fraction * (count - 1))));
       }
@@ -391,11 +568,10 @@ export default class Stocks extends View {
     }
   }
 
-  // The line scaled to its box; the baseline is a dashed rule, 1D adds dashed
-  // session separators at 9:30 and 16:00 ET. All coordinates are percentages.
+  // Render precompiled GPUI `Path` handles (`plot` from `compilePlot`).
   // `hoverPoint` ([x%, y%]) draws a crosshair and dot; `onHover` makes the box
   // report pointer fractions.
-  chartBox(t, geom, color, { height, fill, hoverPoint = null, onHover = null }) {
+  chartBox(t, plot, color, { height, hoverPoint = null, onHover = null }) {
     const box = div().relative().flex_none().w_full().h(height);
     if (onHover) {
       box.on_mouse_move((e, cx) => {
@@ -404,31 +580,13 @@ export default class Stocks extends View {
       });
       box.on_hover((hovered, cx) => { if (!hovered) onHover(null, cx); });
     }
-    if (!geom) return box;
+    if (!plot) return box;
     const layer = (path, paint) => window.paint_path(path, paint).absolute().top(0).left(0).size_full();
     let out = box;
-    if (geom.reference !== null) {
-      out = out.child(layer(
-        PathBuilder.stroke(1).dash_array([3, 3]).move_to("0%", `${geom.reference}%`).line_to("100%", `${geom.reference}%`).build(),
-        t.border));
-    }
-    for (const sx of geom.separators) {
-      out = out.child(layer(
-        PathBuilder.stroke(1).dash_array([2, 3]).move_to(`${sx}%`, "0%").line_to(`${sx}%`, "100%").build(),
-        t.border));
-    }
-    if (fill) {
-      const firstX = geom.points[0][0];
-      const lastX = geom.points[geom.points.length - 1][0];
-      let area = PathBuilder.fill().move_to(`${firstX}%`, "100%");
-      for (const [x, y] of geom.points) area = area.line_to(`${x}%`, `${y}%`);
-      // Close under the last published point, not the box edge: with a fixed
-      // session domain the line stops mid-chart and the fill must too.
-      out = out.child(layer(area.line_to(`${lastX}%`, "100%").close().build(), Background.solid(color).opacity(0.16)));
-    }
-    let line = PathBuilder.stroke(fill ? 2 : 1.25);
-    geom.points.forEach(([x, y], i) => { line = i ? line.line_to(`${x}%`, `${y}%`) : line.move_to(`${x}%`, `${y}%`); });
-    out = out.child(layer(line.build(), color));
+    if (plot.refPath) out = out.child(layer(plot.refPath, t.border));
+    for (const sepPath of plot.sepPaths) out = out.child(layer(sepPath, t.border));
+    if (plot.fillPath) out = out.child(layer(plot.fillPath, Background.solid(color).opacity(0.16)));
+    out = out.child(layer(plot.linePath, color));
     if (hoverPoint) {
       out = out.child(layer(
         PathBuilder.stroke(1).dash_array([2, 3]).move_to(`${hoverPoint[0]}%`, "0%").line_to(`${hoverPoint[0]}%`, "100%").build(),
@@ -483,16 +641,17 @@ export default class Stocks extends View {
       .when(!this.error && Boolean(this.notice), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(this.notice)))
       .when(Boolean(this.message), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(this.message)));
 
+    const now = Date.now();
     const rows = symbols.map((symbol) => {
       const quote = this.quotes[symbol];
       const failed = this.errors[symbol];
-      const rowPrice = quote ? (RH.currentPrice(quote) ?? quote.price) : null;
+      const rowPrice = quote ? (RH.currentPrice(quote, now) ?? quote.price) : null;
       const change = rowPrice && quote?.previousClose
         ? (rowPrice - quote.previousClose) / quote.previousClose * 100 : null;
       const color = this.changeColor(t, change);
       const spark = this.sparks[symbol];
-      const sparkWindow = RH.sessionWindow1D(Date.now(), spark); // 24h day from 12:01 AM ET
-      const geom = spark ? RH.chartGeometry(spark, quote?.previousClose ?? null, { xDomain: sparkWindow }) : null;
+      const sparkWindow = spark ? RH.sessionWindow1D(now, spark) : null; // 24h day from 12:01 AM ET
+      const plot = spark ? this.sparkPlotFor(symbol, spark, quote?.previousClose ?? null, sparkWindow) : null;
       return h_flex().pl(12).pr(10).gap(6).items_center().hover((s) => s.bg(t.hover))
         .child(v_flex().id(`stocks-row-${symbol}`).flex_1().min_w(0).py(7).gap(3).cursor_pointer()
           .on_click((_e, cx) => this.select(cx, symbol))
@@ -500,7 +659,7 @@ export default class Stocks extends View {
             .child(v_flex().flex_1().min_w(0).gap(1)
               .child(div().font_semibold().truncate().child(symbol))
               .child(div().text_size(11).text_color(t.dim).truncate().child(this.names[symbol] ?? "")))
-            .when(Boolean(geom), (el) => el.child(this.chartBox(t, geom, color, { height: 22, fill: false }).w(56).flex_none()))
+            .when(Boolean(plot), (el) => el.child(this.chartBox(t, plot, color, { height: 22 }).w(56).flex_none()))
             .child(v_flex().flex_none().w(92).gap(1)
               .child(div().text_right().text_color(quote && !failed ? t.foreground : t.dim)
                 .child(rowPrice ? RH.formatPrice(rowPrice) : failed ? "Unavailable" : "Waiting…"))
@@ -528,7 +687,8 @@ export default class Stocks extends View {
     const symbol = this.selected;
     const quote = this.quotes[symbol];
     const name = this.names[symbol] ?? "";
-    const session = RH.sessionBucket(Date.now());
+    const now = Date.now();
+    const session = RH.sessionBucket(now);
     const sessionColor = session === "reg" ? up(t) : session === "closed" ? t.dim : t.working;
     const candles = this.chart && this.chart.symbol === symbol && this.chart.range === this.range
       ? this.chart.candles : null;
@@ -536,7 +696,7 @@ export default class Stocks extends View {
     const hovered = candles && this.hoverIndex !== null ? candles[this.hoverIndex] : null;
     const baseline = candles ? RH.baselineFor(this.range, candles, quote) : (quote?.previousClose ?? null);
     const last = candles?.length ? candles[candles.length - 1].close : (quote?.price ?? null);
-    const live = RH.currentPrice(quote);
+    const live = RH.currentPrice(quote, now);
     // At the line's tip (or at rest) show the live quote: overnight candle
     // closes lag real 24 Hour Market prints in Robinhood's feed.
     const atTip = hovered && candles && this.hoverIndex === candles.length - 1;
@@ -548,10 +708,10 @@ export default class Stocks extends View {
     // 1D spans the full 24h window (12:01 AM -> 12:01 AM ET), so the line
     // covers only what's been published so far today. 1W..ALL strip weekends
     // and holidays and space trading bars evenly.
-    const domain = this.range === "1D" ? RH.sessionWindow1D(Date.now(), candles) : null;
+    const domain = this.range === "1D" ? RH.sessionWindow1D(now, candles) : null;
     this.chartDomain = candles ? domain : null;
-    const geom = candles ? RH.chartGeometry(candles, baseline, { separators: this.range === "1D", xDomain: domain }) : null;
-    const hoverPoint = geom && hovered ? geom.points[this.hoverIndex] : null;
+    const plot = candles ? this.chartPlotFor(candles, baseline, this.range, domain) : null;
+    const hoverPoint = plot && hovered ? plot.geom.points[this.hoverIndex] : null;
 
     const header = h_flex().flex_none().px(12).pt(12).items_center().gap(8)
       .child(div().id("stocks-back").flex_none().w(20).text_size(15).text_color(t.dim).cursor_pointer()
@@ -576,11 +736,11 @@ export default class Stocks extends View {
       .when(Boolean(this.chartError), (el) => el.child(
         div().h(170).flex().items_center().justify_center().text_size(11.5).text_color(down(t))
           .child(this.chartError)))
-      .when(!this.chartError && !geom, (el) => el.child(
+      .when(!this.chartError && !plot, (el) => el.child(
         div().h(170).flex().items_center().justify_center().text_size(11.5).text_color(t.dim)
           .child(this.chartLoading ? `Loading ${this.range}…` : "No prices for this range.")))
-      .when(Boolean(geom), (el) => el
-        .child(this.chartBox(t, geom, color, { height: 170, fill: true, hoverPoint, onHover: (f, cx) => this.hoverChart(f, cx) }))
+      .when(Boolean(plot), (el) => el
+        .child(this.chartBox(t, plot, color, { height: 170, hoverPoint, onHover: (f, cx) => this.hoverChart(f, cx) }))
         .child(h_flex().text_size(10).text_color(t.dim)
           .child(div().flex_1().child(RH.formatAxisET(domain ? domain.t0 : candles[0].t, this.range)))
           .child(div().child(RH.formatAxisET(domain ? domain.t1 : candles[candles.length - 1].t, this.range)))));
