@@ -3,7 +3,7 @@
 // with the Robinhood tabs 1D 1W 1M 3M YTD 1Y 5Y ALL. The 1D tab spans the
 // 24-hour day resetting at 12:01 AM ET (bounds=24_5), while 1W..ALL strip
 // weekends and NYSE holidays. Data: api.robinhood.com's public endpoints.
-import { View, div, image, PathBuilder, Background } from "gpui-kit";
+import { View, div, image, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { nextCommand, setShared, shared, theme, window as appWindow } from "herdr";
 import * as RH from "./robinhood.js";
@@ -17,6 +17,9 @@ const STARTER = ["VOO", "NVDA", "AAPL", "MSFT", "AMZN", "TSLA"];
 const QUOTE_INTERVAL_MS = 60_000;
 const LIVE_SAMPLE_MS = 15_000;
 const LOGO = "mods/stocks/icon.svg";
+const SPINNER = "mods/workspace-chrome/spinner.svg";
+const PULSE = { from: 0.3, to: 0.85, period: 1100 };
+const SKELETON_NAME_WIDTHS = [86, 56, 68, 78, 62, 52];
 // Robinhood's up/down, through the theme so light and dark both read well.
 const up = (t) => t.ansi2;
 const down = (t) => t.ansi1;
@@ -603,6 +606,21 @@ export default class Stocks extends View {
       .on_click((_e, cx) => onClick(cx)).child(label);
   }
 
+  spinner(t, size = 13) {
+    return svg(SPINNER).size(size).flex_none().text_color(t.working).spin(900);
+  }
+
+  skeletonPill(t, width, height, radius = 3) {
+    return div().flex_none().w(width).h(height).rounded(radius)
+      .bg(t.raised).border_1().border_color(t.border).loop("opacity", PULSE);
+  }
+
+  sparkPlaceholder(t) {
+    return h_flex().flex_none().w(56).h(22).items_center()
+      .child(div().w_full().h(11).rounded(4).bg(t.raised).border_1().border_color(t.border)
+        .loop("opacity", PULSE));
+  }
+
   // ------------------------------------------------------------------ views
 
   render() {
@@ -614,8 +632,12 @@ export default class Stocks extends View {
 
   panel(root, t) {
     const { paused, symbols } = this.prefs;
+    const hasAnyWatchlistData = symbols.some((s) =>
+      Boolean(this.quotes[s] || this.sparks[s]?.length || this.errors[s]));
+    const isColdLoading = symbols.length > 0 && this.quotesLoading && !hasAnyWatchlistData && !this.message;
     const statusColor = paused ? t.blocked : this.quotesLoading ? t.working : t.done;
     const status = paused ? "Auto-refresh paused"
+      : isColdLoading ? "Fetching market data…"
       : this.quotesLoading ? "Refreshing quotes…"
       : RH.sessionBucket(Date.now()) === "overnight"
       ? `Live overnight · sampling every ${LIVE_SAMPLE_MS / 1000}s`
@@ -627,7 +649,7 @@ export default class Stocks extends View {
         .child(div().flex_none().text_size(13.5).font_semibold().child("Stocks"))
         .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim)
           .child(`${symbols.length} ${symbols.length === 1 ? "ticker" : "tickers"}`))
-        .child(this.button(t, "stocks-refresh", "Refresh", (cx) => this.refreshQuotes(cx, { force: true })))
+        .child(this.button(t, "stocks-refresh", "Refresh", (cx) => { this.refreshQuotes(cx, { force: true }); cx.notify(); }))
         .child(this.button(t, "stocks-pause", paused ? "Resume" : "Pause", (cx) => this.act(cx, () => this.togglePause()))))
       .child(h_flex().items_center().gap(6)
         .child(div().flex_none().w(6).h(6).rounded_full().bg(statusColor)
@@ -642,9 +664,10 @@ export default class Stocks extends View {
       .when(Boolean(this.message), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(this.message)));
 
     const now = Date.now();
-    const rows = symbols.map((symbol) => {
+    const rows = symbols.map((symbol, index) => {
       const quote = this.quotes[symbol];
       const failed = this.errors[symbol];
+      const name = this.names[symbol];
       const rowPrice = quote ? (RH.currentPrice(quote, now) ?? quote.price) : null;
       const change = rowPrice && quote?.previousClose
         ? (rowPrice - quote.previousClose) / quote.previousClose * 100 : null;
@@ -652,18 +675,32 @@ export default class Stocks extends View {
       const spark = this.sparks[symbol];
       const sparkWindow = spark ? RH.sessionWindow1D(now, spark) : null; // 24h day from 12:01 AM ET
       const plot = spark ? this.sparkPlotFor(symbol, spark, quote?.previousClose ?? null, sparkWindow) : null;
+      const rowFetching = !rowPrice && !failed && this.quotesLoading;
+      const sparkFetching = !plot && !failed && this.quotesLoading;
+      const nameSkeletonW = SKELETON_NAME_WIDTHS[index % SKELETON_NAME_WIDTHS.length];
       return h_flex().pl(12).pr(10).gap(6).items_center().hover((s) => s.bg(t.hover))
         .child(v_flex().id(`stocks-row-${symbol}`).flex_1().min_w(0).py(7).gap(3).cursor_pointer()
           .on_click((_e, cx) => this.select(cx, symbol))
           .child(h_flex().gap(10).items_center()
             .child(v_flex().flex_1().min_w(0).gap(1)
               .child(div().font_semibold().truncate().child(symbol))
-              .child(div().text_size(11).text_color(t.dim).truncate().child(this.names[symbol] ?? "")))
+              .when(Boolean(name) || failed || !this.quotesLoading, (el) =>
+                el.child(div().text_size(11).text_color(t.dim).truncate().child(name ?? "")))
+              .when(!name && !failed && this.quotesLoading, (el) =>
+                el.child(h_flex().h(15).items_center().child(this.skeletonPill(t, nameSkeletonW, 7, 3)))))
             .when(Boolean(plot), (el) => el.child(this.chartBox(t, plot, color, { height: 22 }).w(56).flex_none()))
+            .when(sparkFetching, (el) => el.child(this.sparkPlaceholder(t)))
             .child(v_flex().flex_none().w(92).gap(1)
-              .child(div().text_right().text_color(quote && !failed ? t.foreground : t.dim)
-                .child(rowPrice ? RH.formatPrice(rowPrice) : failed ? "Unavailable" : "Waiting…"))
-              .child(div().text_right().text_size(11).text_color(color).child(RH.formatPercent(change)))))
+              .when(isColdLoading, (el) => el
+                .child(h_flex().h(18).items_center().justify_end().child(this.skeletonPill(t, 54, 9, 4)))
+                .child(h_flex().h(15).items_center().justify_end().child(this.skeletonPill(t, 38, 7, 3))))
+              .when(!isColdLoading, (el) => el
+                .when(rowFetching, (col) => col.child(h_flex().h(18).gap(5).items_center().justify_end()
+                  .child(this.spinner(t, 11))
+                  .child(div().text_size(11.5).text_color(t.muted).child("Fetching…"))))
+                .when(!rowFetching, (col) => col.child(div().text_right().text_color(quote && !failed ? t.foreground : t.dim)
+                  .child(rowPrice ? RH.formatPrice(rowPrice) : failed ? "Unavailable" : "Waiting…")))
+                .child(div().text_right().text_size(11).text_color(color).child(RH.formatPercent(change))))))
           .when(Boolean(failed), (el) => el.child(div().text_size(11).text_color(t.blocked)
             .child(`${quote ? "Cached quote · " : ""}${failed}`))))
         .child(div().id(`stocks-remove-${symbol}`).flex_none().w(14).text_right().text_color(t.dim).cursor_pointer()
@@ -674,6 +711,12 @@ export default class Stocks extends View {
     const list = v_flex().id("stocks-list").flex_1().min_h(0).pt(8).overflow_y_scrollbar()
       .when(!symbols.length, (el) => el.child(div().px(12).py(6).text_color(t.dim)
         .child("Your watchlist is empty. Add a ticker above.")))
+      .when(isColdLoading, (el) => el.child(div().px(12).pb(4).child(
+        h_flex().id("stocks-cold-loading").px(10).py(7).gap(8).items_center()
+          .rounded(6).bg(t.raised).border_1().border_color(t.border)
+          .child(this.spinner(t, 13))
+          .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.muted).truncate()
+            .child("Fetching live quotes & 24h charts…")))))
       .children(rows);
 
     const footer = v_flex().flex_none().px(12).py(10).border_t(1).border_color(t.border)
@@ -694,7 +737,8 @@ export default class Stocks extends View {
       ? this.chart.candles : null;
     if (this.hoverIndex !== null && (!candles || this.hoverIndex >= candles.length)) this.hoverIndex = null;
     const hovered = candles && this.hoverIndex !== null ? candles[this.hoverIndex] : null;
-    const baseline = candles ? RH.baselineFor(this.range, candles, quote) : (quote?.previousClose ?? null);
+    const baseline = candles ? RH.baselineFor(this.range, candles, quote)
+      : (this.range === "1D" ? (quote?.previousClose ?? null) : null);
     const last = candles?.length ? candles[candles.length - 1].close : (quote?.price ?? null);
     const live = RH.currentPrice(quote, now);
     // At the line's tip (or at rest) show the live quote: overnight candle
@@ -712,13 +756,17 @@ export default class Stocks extends View {
     this.chartDomain = candles ? domain : null;
     const plot = candles ? this.chartPlotFor(candles, baseline, this.range, domain) : null;
     const hoverPoint = plot && hovered ? plot.geom.points[this.hoverIndex] : null;
+    const chartFetching = this.chartLoading || (!candles && this.quotesLoading);
+    const priceFetching = !price && (this.chartLoading || this.quotesLoading);
 
     const header = h_flex().flex_none().px(12).pt(12).items_center().gap(8)
       .child(div().id("stocks-back").flex_none().w(20).text_size(15).text_color(t.dim).cursor_pointer()
         .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.back(cx)).child("‹"))
       .child(v_flex().flex_1().min_w(0).gap(1)
         .child(div().text_size(14).font_semibold().truncate().child(symbol))
-        .when(Boolean(name), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(name))))
+        .when(Boolean(name), (el) => el.child(div().text_size(11).text_color(t.dim).truncate().child(name)))
+        .when(!name && (this.chartLoading || this.quotesLoading), (el) =>
+          el.child(h_flex().h(15).items_center().child(this.skeletonPill(t, 72, 7, 3)))))
       .child(h_flex().flex_none().gap(6).items_center().px(8).h(22).rounded(11).border_1().border_color(t.border)
         .child(div().w(6).h(6).rounded_full().bg(sessionColor))
         .child(div().text_size(11).text_color(sessionColor).child(RH.SESSION_LABELS[session])));
@@ -726,22 +774,45 @@ export default class Stocks extends View {
     const baseLabel = hovered ? RH.formatAxisET(hovered.t, this.range)
       : this.range === "1D" && baseline ? `Prev close ${RH.formatPrice(baseline)}` : null;
     const priceBlock = v_flex().flex_none().px(12).pt(10).gap(2)
-      .child(h_flex().gap(10).items_end()
-        .child(div().text_size(26).font_semibold().child(price ? RH.formatPrice(price) : "—"))
-        .child(div().pb(4).text_size(12.5).font_semibold().text_color(color).child(RH.formatChange(change, percent))))
-      .child(div().text_size(11).text_color(t.dim)
-        .child(baseLabel ?? "—"));
+      .when(priceFetching, (el) => el
+        .child(h_flex().h(34).gap(10).items_center()
+          .child(this.skeletonPill(t, 112, 22, 6))
+          .child(this.skeletonPill(t, 84, 12, 4)))
+        .child(div().text_size(11).text_color(t.muted).child("Fetching latest quote…")))
+      .when(!priceFetching, (el) => el
+        .child(h_flex().gap(10).items_end()
+          .child(div().text_size(26).font_semibold().child(price ? RH.formatPrice(price) : "—"))
+          .when(Boolean(price) && change === null && chartFetching, (row) =>
+            row.child(h_flex().pb(6).items_center().child(this.skeletonPill(t, 84, 12, 4))))
+          .when(!price || change !== null || !chartFetching, (row) =>
+            row.child(div().pb(4).text_size(12.5).font_semibold().text_color(color)
+              .child(RH.formatChange(change, percent)))))
+        .child(div().text_size(11).text_color(t.dim)
+          .child(baseLabel ?? "—")));
 
     const chartArea = v_flex().flex_none().px(12).pt(8).gap(4)
-      .when(Boolean(this.chartError), (el) => el.child(
-        div().h(170).flex().items_center().justify_center().text_size(11.5).text_color(down(t))
-          .child(this.chartError)))
-      .when(!this.chartError && !plot, (el) => el.child(
-        div().h(170).flex().items_center().justify_center().text_size(11.5).text_color(t.dim)
-          .child(this.chartLoading ? `Loading ${this.range}…` : "No prices for this range.")))
+      .when(Boolean(this.chartError), (el) => el
+        .child(v_flex().w_full().h(170).px(14).rounded(8).border_1().border_color(t.border)
+          .items_center().justify_center().text_size(11.5).text_color(down(t)).text_center()
+          .child(this.chartError))
+        .child(div().h(14)))
+      .when(!this.chartError && !plot && chartFetching, (el) => el
+        .child(v_flex().id("stocks-chart-loading").w_full().h(170).gap(8).rounded(8)
+          .border_1().border_color(t.border).items_center().justify_center()
+          .child(this.spinner(t, 15))
+          .child(div().text_size(11.5).text_color(t.muted)
+            .child(`Fetching ${this.range} chart…`)))
+        .child(h_flex().h(14).items_center().justify_between()
+          .child(this.skeletonPill(t, 64, 6, 3))
+          .child(this.skeletonPill(t, 64, 6, 3))))
+      .when(!this.chartError && !plot && !chartFetching, (el) => el
+        .child(v_flex().w_full().h(170).px(14).rounded(8).border_1().border_color(t.border)
+          .items_center().justify_center().text_size(11.5).text_color(t.dim)
+          .child("No prices for this range."))
+        .child(div().h(14)))
       .when(Boolean(plot), (el) => el
         .child(this.chartBox(t, plot, color, { height: 170, hoverPoint, onHover: (f, cx) => this.hoverChart(f, cx) }))
-        .child(h_flex().text_size(10).text_color(t.dim)
+        .child(h_flex().h(14).items_center().text_size(10).text_color(t.dim)
           .child(div().flex_1().child(RH.formatAxisET(domain ? domain.t0 : candles[0].t, this.range)))
           .child(div().child(RH.formatAxisET(domain ? domain.t1 : candles[candles.length - 1].t, this.range)))));
 
