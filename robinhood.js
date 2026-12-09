@@ -21,11 +21,19 @@
 //     spans >= 3month reject bounds != regular; span=all needs an explicit
 //     `start` and caps the candle count, so ALL anchors monthly candles at
 //     the instrument's own list_date.
+//
+// Ticker news (unauthenticated Yahoo Finance RSS + Search JSON; Robinhood's
+// /midlands/news/ returns empty results without auth):
+//   GET https://feeds.finance.yahoo.com/rss/2.0/headline?s=<SYM>&region=US&lang=en-US
+//   GET https://query2.finance.yahoo.com/v1/finance/search?q=<SYM>&quotesCount=0&newsCount=12
 
 export const RANGES = ["1D", "1W", "1M", "3M", "YTD", "1Y", "5Y", "ALL"];
 
 const API = "https://api.robinhood.com";
+const YAHOO_RSS_URL = "https://feeds.finance.yahoo.com/rss/2.0/headline";
+const YAHOO_SEARCH_URL = "https://query2.finance.yahoo.com/v1/finance/search";
 const HEADERS = { "User-Agent": "herdr-stocks/0.1.0", Accept: "application/json" };
+const RSS_HEADERS = { "User-Agent": HEADERS["User-Agent"], Accept: "application/rss+xml, text/xml, */*" };
 const MAX_BATCH_SYMBOLS = 50;
 
 // Primary request per tab, then fallbacks when Robinhood rejects a combo
@@ -774,4 +782,289 @@ export function baselineFor(range, candles, quote) {
     return quote.previousClose;
   }
   return candles.length ? candles[0].close : null;
+}
+
+/** Relative age or ET date label for a news article (hand-rolled; no Intl in QuickJS). */
+export function formatNewsAge(publishedAt, now = Date.now()) {
+  if (!Number.isFinite(publishedAt) || publishedAt <= 0) return "";
+  const elapsedSec = Math.max(0, Math.floor((now - publishedAt) / 1000));
+  if (elapsedSec < 60) return "Just now";
+  if (elapsedSec < 3600) return `${Math.floor(elapsedSec / 60)}m ago`;
+  if (elapsedSec < 86_400) return `${Math.floor(elapsedSec / 3600)}h ago`;
+  if (elapsedSec < 7 * 86_400) return `${Math.floor(elapsedSec / 86_400)}d ago`;
+  const p = etParts(publishedAt);
+  const nowYear = etParts(now).year;
+  return p.year === nowYear ? `${MONTHS[p.month - 1]} ${p.day}` : `${MONTHS[p.month - 1]} ${p.day}, ${p.year}`;
+}
+
+// ---------------------------------------------------------------------------
+// Ticker news (Yahoo Finance RSS + Search JSON, unauthenticated).
+
+const NAMED_ENTITIES = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: "\"",
+  apos: "'",
+  nbsp: " ",
+  ndash: "\u2013",
+  mdash: "\u2014",
+  lsquo: "\u2018",
+  rsquo: "\u2019",
+  ldquo: "\u201C",
+  rdquo: "\u201D",
+  hellip: "\u2026",
+};
+
+const CDATA_RE = /<!\[CDATA\[([\s\S]*?)\]\]>/g;
+const ENTITY_RE = /&(?:#(\d+)|#x([0-9a-fA-F]+)|([a-zA-Z]+));/g;
+const HTML_TAG_RE = /<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+[^<>]*|\s*\/)?>/g;
+const VALID_HTTP_URL_RE = /^https?:\/\/([^/?#\s]+)/i;
+const RFC2822_DATE_RE = /(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s+(\d{2}):(\d{2})(?::(\d{2}))?\s*(GMT|UTC|EST|EDT|[+-]\d{4})?/i;
+
+const RSS_TITLE_RE = /<title\b[^>]*>([\s\S]*?)<\/title>/i;
+const RSS_DESC_RE = /<description\b[^>]*>([\s\S]*?)<\/description>/i;
+const RSS_LINK_RE = /<link\b[^>]*>([\s\S]*?)<\/link>/i;
+const RSS_PUBDATE_RE = /<pubDate\b[^>]*>([\s\S]*?)<\/pubDate>/i;
+const RSS_GUID_RE = /<guid\b[^>]*>([\s\S]*?)<\/guid>/i;
+
+const PUBLISHER_BY_DOMAIN = {
+  "finance.yahoo.com": "Yahoo Finance",
+  "fool.com": "Motley Fool",
+  "reuters.com": "Reuters",
+  "stocktwits.com": "Stocktwits",
+  "247wallst.com": "24/7 Wall St.",
+  "benzinga.com": "Benzinga",
+  "marketbeat.com": "MarketBeat",
+  "barchart.com": "Barchart",
+  "investors.com": "Investor's Business Daily",
+  "barrons.com": "Barron's",
+  "wsj.com": "WSJ",
+  "cnbc.com": "CNBC",
+  "seekingalpha.com": "Seeking Alpha",
+  "investing.com": "Investing.com",
+  "bloomberg.com": "Bloomberg",
+  "marketwatch.com": "MarketWatch",
+  "etf.com": "etf.com",
+  "zacks.com": "Zacks",
+  "tipranks.com": "TipRanks",
+  "tikr.com": "TIKR",
+};
+const PUBLISHER_DOMAIN_ENTRIES = Object.entries(PUBLISHER_BY_DOMAIN);
+
+function unwrapCdata(raw) {
+  return typeof raw === "string" ? raw.replace(CDATA_RE, "$1") : "";
+}
+
+function decodeEntities(raw) {
+  if (typeof raw !== "string" || !raw.includes("&")) return raw ?? "";
+  return raw.replace(ENTITY_RE, (match, dec, hex, named) => {
+    if (named) {
+      const mapped = NAMED_ENTITIES[named] ?? NAMED_ENTITIES[named.toLowerCase()];
+      return mapped !== undefined ? mapped : match;
+    }
+    const code = dec !== undefined ? Number(dec) : parseInt(hex, 16);
+    if (code === 0xa0) return " ";
+    if (Number.isInteger(code) && code > 0 && code <= 0x10ffff && (code < 0xd800 || code > 0xdfff)) {
+      return String.fromCodePoint(code);
+    }
+    return match;
+  });
+}
+
+function normalizeTitleKey(title) {
+  return String(title ?? "")
+    .toLowerCase()
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, "\"")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanNewsUrl(raw) {
+  if (typeof raw !== "string" || !raw) return "";
+  const url = decodeEntities(unwrapCdata(raw)).trim();
+  return VALID_HTTP_URL_RE.test(url) && !/\s/.test(url) ? url : "";
+}
+
+function publisherFromUrl(url) {
+  const m = VALID_HTTP_URL_RE.exec(url);
+  if (!m) return "Yahoo Finance";
+  const host = m[1].toLowerCase().replace(/:\d+$/, "").replace(/^www\./, "");
+  if (PUBLISHER_BY_DOMAIN[host]) return PUBLISHER_BY_DOMAIN[host];
+  for (let i = 0; i < PUBLISHER_DOMAIN_ENTRIES.length; i++) {
+    const [domain, label] = PUBLISHER_DOMAIN_ENTRIES[i];
+    if (host.endsWith(`.${domain}`)) return label;
+  }
+  return host || "Yahoo Finance";
+}
+
+function parsePubDate(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  const m = RFC2822_DATE_RE.exec(raw.trim());
+  if (!m) return null;
+  const day = Number(m[1]);
+  const mon = `${m[2][0].toUpperCase()}${m[2].slice(1, 3).toLowerCase()}`;
+  const monthIdx = MONTHS.indexOf(mon);
+  const year = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = m[6] ? Number(m[6]) : 0;
+  if (monthIdx < 0 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) return null;
+  const baseUtc = Date.UTC(year, monthIdx, day, hour, minute, second);
+  if (!Number.isFinite(baseUtc)) return null;
+  const tz = m[7] ? m[7].toUpperCase() : "UTC";
+  let offsetMs = 0;
+  if (tz === "EST") {
+    offsetMs = -5 * 3_600_000;
+  } else if (tz === "EDT") {
+    offsetMs = -4 * 3_600_000;
+  } else if (tz !== "GMT" && tz !== "UTC") {
+    const sign = tz[0] === "-" ? -1 : 1;
+    const tzH = Number(tz.slice(1, 3));
+    const tzM = Number(tz.slice(3, 5));
+    offsetMs = sign * (tzH * 60 + tzM) * 60_000;
+  }
+  return baseUtc - offsetMs;
+}
+
+function cleanSummary(rawDesc, title) {
+  if (typeof rawDesc !== "string" || !rawDesc) return "";
+  let text = decodeEntities(unwrapCdata(rawDesc));
+  text = text.replace(HTML_TAG_RE, " ");
+  text = decodeEntities(text).replace(/\s+/g, " ").trim();
+  if (!text || normalizeTitleKey(text) === normalizeTitleKey(title)) return "";
+  if (text.length <= 180) return text;
+  const slice = text.slice(0, 181);
+  const space = slice.lastIndexOf(" ");
+  const cut = space >= 100 ? slice.slice(0, space) : text.slice(0, 180);
+  return `${cut.replace(/[,;:\s]+$/, "")}…`;
+}
+
+function rssTag(block, re) {
+  const m = re.exec(block);
+  return m ? m[1] : "";
+}
+
+/** Parse Yahoo Finance RSS 2.0 XML `<item>` entries into clean article objects. */
+export function parseNewsRss(xml) {
+  if (typeof xml !== "string" || !xml) return [];
+  const items = [];
+  const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+  let match;
+  while ((match = itemRe.exec(xml)) !== null) {
+    const block = match[1];
+    const title = decodeEntities(unwrapCdata(rssTag(block, RSS_TITLE_RE))).replace(/\s+/g, " ").trim();
+    if (!title) continue;
+    const url = cleanNewsUrl(rssTag(block, RSS_LINK_RE));
+    const guid = decodeEntities(unwrapCdata(rssTag(block, RSS_GUID_RE))).trim();
+    const publishedAt = parsePubDate(decodeEntities(unwrapCdata(rssTag(block, RSS_PUBDATE_RE))));
+    const summary = cleanSummary(rssTag(block, RSS_DESC_RE), title);
+    const publisher = publisherFromUrl(url);
+    items.push({
+      id: guid || url || normalizeTitleKey(title),
+      title,
+      summary,
+      publisher,
+      url,
+      publishedAt,
+    });
+  }
+  return items;
+}
+
+async function fetchYahooText(url, headers) {
+  const response = await fetch(url, { headers });
+  const text = await response.text();
+  if (!response.ok) throw new RobinhoodError(`Yahoo Finance returned HTTP ${response.status}.`, { status: response.status });
+  return text;
+}
+
+async function fetchYahooJson(url) {
+  const text = await fetchYahooText(url, HEADERS);
+  return JSON.parse(text);
+}
+
+const inflightNews = new Map();
+
+/** Recent news articles for a symbol, merging Yahoo Finance RSS snippets with Search metadata. */
+export async function getNews(symbol, { limit = 12 } = {}) {
+  symbol = normalizeSymbol(symbol);
+  const yahooSymbol = symbol.replace(/\./g, "-");
+  let pending = inflightNews.get(symbol);
+  if (!pending) {
+    pending = (async () => {
+      try {
+        const encoded = encodeURIComponent(yahooSymbol);
+        const [rssRes, searchRes] = await Promise.allSettled([
+          fetchYahooText(`${YAHOO_RSS_URL}?s=${encoded}&region=US&lang=en-US`, RSS_HEADERS),
+          fetchYahooJson(`${YAHOO_SEARCH_URL}?q=${encoded}&quotesCount=0&newsCount=12`),
+        ]);
+        if (rssRes.status === "rejected" && searchRes.status === "rejected") {
+          throw new RobinhoodError("Could not load news.");
+        }
+        const rssItems = rssRes.status === "fulfilled" ? parseNewsRss(rssRes.value) : [];
+        const searchRows = searchRes.status === "fulfilled" && Array.isArray(searchRes.value?.news)
+          ? searchRes.value.news
+          : [];
+
+        const items = [];
+        const byId = new Map();
+        const byTitle = new Map();
+        for (const raw of rssItems) {
+          const item = { ...raw };
+          const tKey = normalizeTitleKey(item.title);
+          if (!tKey) continue;
+          if ((item.id && byId.has(item.id)) || byTitle.has(tKey)) continue;
+          items.push(item);
+          if (item.id) byId.set(item.id, item);
+          byTitle.set(tKey, item);
+        }
+
+        for (const row of searchRows) {
+          if (!row || typeof row !== "object") continue;
+          const id = typeof row.uuid === "string" ? row.uuid.trim() : "";
+          const title = typeof row.title === "string"
+            ? decodeEntities(row.title).replace(/\s+/g, " ").trim()
+            : "";
+          const tKey = title ? normalizeTitleKey(title) : "";
+          const publisher = typeof row.publisher === "string" ? row.publisher.trim() : "";
+          const url = cleanNewsUrl(row.link);
+          const pubSec = Number(row.providerPublishTime);
+          const publishedAt = Number.isFinite(pubSec) && pubSec > 0 ? Math.round(pubSec * 1000) : null;
+
+          const existing = (id && byId.get(id)) || (tKey && byTitle.get(tKey)) || null;
+          if (existing) {
+            if (publisher) existing.publisher = publisher;
+            if (publishedAt !== null) existing.publishedAt = publishedAt;
+            if (!existing.url && url) existing.url = url;
+            if (id && !byId.has(id)) {
+              if (!existing.id) existing.id = id;
+              byId.set(id, existing);
+            }
+          } else if (title && url) {
+            const item = {
+              id: id || url || tKey,
+              title,
+              summary: "",
+              publisher: publisher || publisherFromUrl(url),
+              url,
+              publishedAt,
+            };
+            items.push(item);
+            if (item.id) byId.set(item.id, item);
+            if (tKey) byTitle.set(tKey, item);
+          }
+        }
+
+        items.sort((a, b) => (b.publishedAt ?? 0) - (a.publishedAt ?? 0));
+        return items;
+      } finally {
+        if (inflightNews.get(symbol) === pending) inflightNews.delete(symbol);
+      }
+    })();
+    inflightNews.set(symbol, pending);
+  }
+  const all = await pending;
+  return all.slice(0, Math.max(0, limit));
 }

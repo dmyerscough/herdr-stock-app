@@ -1,8 +1,8 @@
 // Stocks: a Robinhood watchlist panel. The list shows every ticker's price,
 // day change and 24-hour sparkline; clicking a row opens its chart in place
-// with the Robinhood tabs 1D 1W 1M 3M YTD 1Y 5Y ALL. The 1D tab spans the
-// 24-hour day resetting at 12:01 AM ET (bounds=24_5), while 1W..ALL strip
-// weekends and NYSE holidays. Data: api.robinhood.com's public endpoints.
+// with the Robinhood tabs 1D 1W 1M 3M YTD 1Y 5Y ALL and recent ticker news
+// below. The 1D tab spans the 24-hour day resetting at 12:01 AM ET
+// (bounds=24_5), while 1W..ALL strip weekends and NYSE holidays.
 import { View, div, image, svg, PathBuilder, Background } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { nextCommand, setShared, shared, theme, window as appWindow } from "herdr";
@@ -16,10 +16,16 @@ const TRAIL_STORE = "stocks.livetrail.v1";
 const STARTER = ["VOO", "NVDA", "AAPL", "MSFT", "AMZN", "TSLA"];
 const QUOTE_INTERVAL_MS = 60_000;
 const LIVE_SAMPLE_MS = 15_000;
+const NEWS_TTL_MS = 5 * 60_000;
 const LOGO = "mods/stocks/icon.svg";
 const SPINNER = "mods/workspace-chrome/spinner.svg";
 const PULSE = { from: 0.3, to: 0.85, period: 1100 };
 const SKELETON_NAME_WIDTHS = [86, 56, 68, 78, 62, 52];
+const NEWS_SKELETON_ROWS = [
+  [68, 42, "94%", "70%"],
+  [56, 38, "88%", "60%"],
+  [74, 44, "92%", "76%"],
+];
 // Robinhood's up/down, through the theme so light and dark both read well.
 const up = (t) => t.ansi2;
 const down = (t) => t.ansi1;
@@ -139,6 +145,10 @@ export default class Stocks extends View {
     this.chartLoading = false;
     this.chartError = "";
     this.hoverIndex = null; // hovered candle in the open chart
+    this.newsCache = new Map(); // symbol -> { items, at }
+    this.newsLoading = false;
+    this.newsError = "";
+    this.newsReqId = 0;
     // Add-ticker field.
     this.typed = "";
     this.notice = "";
@@ -179,11 +189,17 @@ export default class Stocks extends View {
       const sym = sep >= 0 ? key.slice(0, sep) : key;
       if (!keep.has(sym)) this.chartCache.delete(key);
     }
+    for (const sym of this.newsCache.keys()) {
+      if (!keep.has(sym)) this.newsCache.delete(sym);
+    }
     if (this.selected && !keep.has(this.selected)) {
       this.selected = null;
       this.chart = null;
       this.chartPlot = null;
       this.hoverIndex = null;
+      ++this.newsReqId;
+      this.newsLoading = false;
+      this.newsError = "";
     }
   }
 
@@ -237,8 +253,10 @@ export default class Stocks extends View {
   select(cx, symbol) {
     this.selected = symbol;
     this.chartError = "";
+    this.newsError = "";
     this.hoverIndex = null;
     this.openChart(cx);
+    this.ensureNews(cx, symbol);
   }
 
   setRange(cx, range) {
@@ -302,9 +320,12 @@ export default class Stocks extends View {
 
   back(cx) {
     ++this.chartReqId;
+    ++this.newsReqId;
     this.selected = null;
     this.chart = null;
     this.chartLoading = false;
+    this.newsLoading = false;
+    this.newsError = "";
     this.hoverIndex = null;
     cx.notify();
   }
@@ -352,6 +373,9 @@ export default class Stocks extends View {
         const active = (s) => this.prefs.symbols.includes(s);
         if (force && this.selected && this.range !== "1D") {
           this.fetchChart(cx, { quiet: Boolean(this.chart) });
+        }
+        if (force && this.selected) {
+          this.ensureNews(cx, this.selected, { force: true });
         }
         const quotesTask = RH.getQuotes(symbols).then((quotes) => {
           const now = Date.now();
@@ -508,6 +532,47 @@ export default class Stocks extends View {
       } finally {
         if (reqId === this.chartReqId && this.selected === symbol && this.range === range) {
           this.chartLoading = false;
+          cx.notify();
+        }
+      }
+    });
+  }
+
+  ensureNews(cx, symbol, { force = false } = {}) {
+    if (!symbol || this.selected !== symbol) return;
+    const cached = this.newsCache.get(symbol);
+    if (cached && !force && Date.now() - cached.at < NEWS_TTL_MS) {
+      ++this.newsReqId;
+      this.newsLoading = false;
+      this.newsError = "";
+      cx.notify();
+      return;
+    }
+    this.fetchNews(cx, symbol, { quiet: Boolean(cached) });
+  }
+
+  fetchNews(cx, symbol, { quiet = false } = {}) {
+    if (!symbol || this.selected !== symbol) return;
+    const reqId = ++this.newsReqId;
+    this.newsLoading = true;
+    if (!quiet) this.newsError = "";
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const items = await RH.getNews(symbol);
+        if (this.prefs.symbols.includes(symbol)) {
+          this.newsCache.set(symbol, { items, at: Date.now() });
+        }
+        if (reqId !== this.newsReqId || this.selected !== symbol) return;
+        this.newsError = "";
+      } catch (cause) {
+        if (reqId !== this.newsReqId || this.selected !== symbol) return;
+        if (!quiet || !this.newsCache.has(symbol)) {
+          this.newsError = cause instanceof Error ? cause.message : "Could not load news.";
+        }
+      } finally {
+        if (reqId === this.newsReqId && this.selected === symbol) {
+          this.newsLoading = false;
           cx.notify();
         }
       }
@@ -759,7 +824,7 @@ export default class Stocks extends View {
     const chartFetching = this.chartLoading || (!candles && this.quotesLoading);
     const priceFetching = !price && (this.chartLoading || this.quotesLoading);
 
-    const header = h_flex().flex_none().px(12).pt(12).items_center().gap(8)
+    const header = h_flex().flex_none().px(12).pt(12).pb(8).items_center().gap(8)
       .child(div().id("stocks-back").flex_none().w(20).text_size(15).text_color(t.dim).cursor_pointer()
         .hover((s) => s.text_color(t.foreground)).on_click((_e, cx) => this.back(cx)).child("‹"))
       .child(v_flex().flex_1().min_w(0).gap(1)
@@ -773,7 +838,7 @@ export default class Stocks extends View {
 
     const baseLabel = hovered ? RH.formatAxisET(hovered.t, this.range)
       : this.range === "1D" && baseline ? `Prev close ${RH.formatPrice(baseline)}` : null;
-    const priceBlock = v_flex().flex_none().px(12).pt(10).gap(2)
+    const priceBlock = v_flex().flex_none().px(12).pt(4).gap(2)
       .when(priceFetching, (el) => el
         .child(h_flex().h(34).gap(10).items_center()
           .child(this.skeletonPill(t, 112, 22, 6))
@@ -833,6 +898,64 @@ export default class Stocks extends View {
           ? "Robinhood · 24h activity, resets 12:01 AM ET"
           : "Robinhood · trading days only · weekends & holidays removed"));
 
-    return root.child(header).child(priceBlock).child(chartArea).child(pills).child(note);
+    const articles = this.newsCache.get(symbol)?.items ?? null;
+    const newsSection = v_flex().flex_none().w_full().pb(8).border_t(1).border_color(t.border)
+      .child(h_flex().px(12).pt(10).pb(6).items_center().gap(6)
+        .child(div().flex_none().text_size(12).font_semibold().child("News"))
+        .when(Boolean(articles) && this.newsLoading, (el) => el.child(this.spinner(t, 11)))
+        .child(div().flex_1())
+        .child(div().flex_none().text_size(10.5).text_color(t.dim).child("Yahoo Finance")))
+      .when(!articles && this.newsLoading, (el) => el
+        .child(div().px(12).pb(4).child(
+          h_flex().id("stocks-news-loading").px(10).py(7).gap(8).items_center()
+            .rounded(6).bg(t.raised).border_1().border_color(t.border)
+            .child(this.spinner(t, 12))
+            .child(div().flex_1().min_w(0).text_size(11.5).text_color(t.muted).truncate()
+              .child("Fetching latest news…"))))
+        .children(NEWS_SKELETON_ROWS.map(([pubW, ageW, line1W, line2W], idx) =>
+          v_flex().px(12).py(9).gap(5)
+            .when(idx < NEWS_SKELETON_ROWS.length - 1, (row) => row.border_b(1).border_color(t.border))
+            .child(h_flex().items_center().gap(6)
+              .child(this.skeletonPill(t, pubW, 7, 3))
+              .child(this.skeletonPill(t, ageW, 7, 3)))
+            .child(this.skeletonPill(t, line1W, 9, 3))
+            .child(this.skeletonPill(t, line2W, 9, 3)))))
+      .when(!articles && !this.newsLoading && Boolean(this.newsError), (el) =>
+        el.child(h_flex().px(12).py(8).gap(8).items_center()
+          .child(div().flex_1().min_w(0).text_size(11.5).text_color(down(t)).child(this.newsError))
+          .child(this.button(t, "stocks-news-retry", "Retry", (cx) => this.ensureNews(cx, symbol, { force: true })))))
+      .when(Boolean(articles) && articles.length === 0, (el) =>
+        el.child(div().px(12).py(8).text_size(11.5).text_color(t.dim)
+          .child(`No recent news for ${symbol}.`)))
+      .when(Boolean(articles) && articles.length > 0, (el) =>
+        el.children(articles.map((article, index) => {
+          const age = RH.formatNewsAge(article.publishedAt, now);
+          return v_flex().id(`stocks-news-${symbol}-${index}`).w_full().px(12).py(9).gap(3)
+            .when(index < articles.length - 1, (row) => row.border_b(1).border_color(t.border))
+            .when(Boolean(article.url), (row) => row.cursor_pointer().hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => cx.open_url(article.url)))
+            .child(h_flex().w_full().items_center().gap(4)
+              .child(div().min_w(0).truncate().text_size(10.5).font_semibold().text_color(t.muted)
+                .child(article.publisher || "Yahoo Finance"))
+              .when(Boolean(age), (meta) => meta.child(div().flex_none().text_size(10.5).text_color(t.dim)
+                .child(`· ${age}`)))
+              .child(div().flex_1())
+              .when(Boolean(article.url), (meta) => meta.child(div().flex_none().text_size(10.5).text_color(t.dim)
+                .child("↗"))))
+            .child(div().w_full().text_size(12).line_height("16.5px").font_semibold().text_color(t.foreground)
+              .child(article.title))
+            .when(Boolean(article.summary), (row) =>
+              row.child(div().w_full().text_size(11).line_height("15.5px").text_color(t.dim)
+                .child(article.summary)));
+        })));
+
+    const body = v_flex().id(`stocks-detail-${symbol}`).flex_1().min_h(0).overflow_y_scrollbar()
+      .child(priceBlock)
+      .child(chartArea)
+      .child(pills)
+      .child(note)
+      .child(newsSection);
+
+    return root.child(header).child(body);
   }
 }

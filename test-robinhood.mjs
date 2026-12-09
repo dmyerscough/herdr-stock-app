@@ -194,6 +194,84 @@ ok(RH.formatAxisET(Date.UTC(2026, 11, 8, 5, 0), "1D") === "Dec 8 · 12:00 AM EST
 ok(RH.formatAxisET(Date.UTC(2026, 11, 7, 14, 30), "1D") === "Dec 7 · 9:30 AM EST", "market-open caption is zoned");
 ok(RH.formatAxisET(Date.UTC(2026, 11, 8, 5, 0), "1M") === "Dec 8", "date-only captions stay date-only");
 
+// --- news RSS parsing & relative age formatting (hand-rolled; no Intl or DOMParser)
+const sampleRss = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Yahoo! Finance: NVDA News</title>
+    <description>Latest Financial News for NVDA</description>
+    <link>http://finance.yahoo.com/q/h?s=NVDA</link>
+    <item>
+      <title><![CDATA[Nvidia&#39;s AI Margins &amp; Outlook &mdash; Why Churn Is &lt;10% &#x1F4C8;]]></title>
+      <description>&lt;p&gt;Analysts see churn &amp;lt;10% and capex &amp;lt; $5B&amp;nbsp;even as &lt;a href="https://example.com"&gt;cloud demand&lt;/a&gt; surges.&lt;/p&gt;</description>
+      <link>https://www.fool.com/investing/2026/12/09/nvda/?a=1&amp;b=2</link>
+      <pubDate>Wed, 09 Dec 2026 06:50:28 +0000</pubDate>
+      <guid isPermaLink="false">uuid-1</guid>
+    </item>
+    <item>
+      <title>Same Title Snippet</title>
+      <description>  same   title snippet </description>
+      <link>https://finance.yahoo.com/news/same-title.html</link>
+      <pubDate>Tue, 08 Dec 2026 09:30:00 -0500</pubDate>
+      <guid>uuid-2</guid>
+    </item>
+    <item>
+      <title>Long Summary Truncation Check</title>
+      <description>${"word ".repeat(55)}</description>
+      <link>javascript:alert(1)</link>
+      <pubDate>Tue, 08 Dec 2026 14:00 GMT</pubDate>
+      <guid>uuid-3</guid>
+    </item>
+  </channel>
+</rss>`;
+
+const parsedRss = RH.parseNewsRss(sampleRss);
+ok(parsedRss.length === 3, "parseNewsRss reads <item> blocks and ignores channel metadata", String(parsedRss.length));
+ok(
+  parsedRss[0].title === "Nvidia's AI Margins & Outlook — Why Churn Is <10% 📈",
+  "parseNewsRss unwraps CDATA and decodes named/decimal/hex entities",
+  parsedRss[0].title,
+);
+ok(
+  parsedRss[0].summary === "Analysts see churn <10% and capex < $5B even as cloud demand surges.",
+  "parseNewsRss strips escaped HTML tags while preserving <10% and < $5B",
+  parsedRss[0].summary,
+);
+ok(
+  parsedRss[0].url === "https://www.fool.com/investing/2026/12/09/nvda/?a=1&b=2"
+    && parsedRss[0].publisher === "Motley Fool",
+  "parseNewsRss decodes query entities and maps publisher host",
+  JSON.stringify([parsedRss[0].url, parsedRss[0].publisher]),
+);
+ok(
+  parsedRss[0].publishedAt === Date.UTC(2026, 11, 9, 6, 50, 28),
+  "parseNewsRss parses RFC-2822 +0000 timestamp",
+  String(parsedRss[0].publishedAt),
+);
+ok(
+  parsedRss[1].summary === "" && parsedRss[1].publisher === "Yahoo Finance"
+    && parsedRss[1].publishedAt === Date.UTC(2026, 11, 8, 14, 30, 0),
+  "parseNewsRss drops duplicate-title summary and applies -0500 offset",
+  JSON.stringify(parsedRss[1]),
+);
+ok(
+  parsedRss[2].url === ""
+    && parsedRss[2].summary.endsWith("…")
+    && parsedRss[2].summary.length <= 181
+    && parsedRss[2].publishedAt === Date.UTC(2026, 11, 8, 14, 0, 0),
+  "parseNewsRss rejects non-http URLs and truncates long summaries on word boundary",
+  JSON.stringify(parsedRss[2]),
+);
+
+const ageNow = Date.UTC(2026, 11, 9, 15, 0, 0); // Dec 9, 2026 10:00 AM EST
+ok(RH.formatNewsAge(null, ageNow) === "" && RH.formatNewsAge(0, ageNow) === "", "formatNewsAge handles invalid timestamps");
+ok(RH.formatNewsAge(ageNow - 25_000, ageNow) === "Just now", "formatNewsAge < 60s");
+ok(RH.formatNewsAge(ageNow - 18 * 60_000, ageNow) === "18m ago", "formatNewsAge minutes");
+ok(RH.formatNewsAge(ageNow - 5 * 3_600_000, ageNow) === "5h ago", "formatNewsAge hours");
+ok(RH.formatNewsAge(ageNow - 3 * 86_400_000, ageNow) === "3d ago", "formatNewsAge days");
+ok(RH.formatNewsAge(Date.UTC(2026, 10, 20, 15, 0, 0), ageNow) === "Nov 20", "formatNewsAge same-year ET date", RH.formatNewsAge(Date.UTC(2026, 10, 20, 15, 0, 0), ageNow));
+ok(RH.formatNewsAge(Date.UTC(2025, 11, 20, 15, 0, 0), ageNow) === "Dec 20, 2025", "formatNewsAge older-year ET date", RH.formatNewsAge(Date.UTC(2025, 11, 20, 15, 0, 0), ageNow));
+
 // --- live API
 const [p1, p2] = await Promise.all([RH.getInstrument("voo"), RH.getInstrument("VOO")]);
 const inst = p1;
@@ -287,6 +365,33 @@ try {
 } catch (e) {
   ok(e instanceof RH.RobinhoodError, "unknown ticker throws", e.message);
 }
+
+// --- live ticker news (Yahoo Finance RSS + Search JSON)
+const [nvdaNewsA, nvdaNewsB, brkbNews, nopeNews] = await Promise.all([
+  RH.getNews("nvda"),
+  RH.getNews("NVDA"),
+  RH.getNews("BRK.B"),
+  RH.getNews("NOPEXYZ"),
+]);
+ok(
+  Array.isArray(nvdaNewsA) && nvdaNewsA.length > 0 && nvdaNewsA.length <= 12
+    && nvdaNewsA.length === nvdaNewsB.length
+    && nvdaNewsA.every((n) => Boolean(n.id && n.title && n.publisher) && /^https?:\/\/[^/?#\s]+/i.test(n.url))
+    && nvdaNewsA.every((n, i) => i === 0 || (nvdaNewsA[i - 1].publishedAt ?? 0) >= (n.publishedAt ?? 0)),
+  "getNews(NVDA) returns sorted, deduplicated articles with publishers and valid URLs",
+  JSON.stringify(nvdaNewsA[0]),
+);
+ok(
+  Array.isArray(brkbNews) && brkbNews.length > 0
+    && brkbNews.every((n) => Boolean(n.title && n.publisher) && /^https?:\/\/[^/?#\s]+/i.test(n.url)),
+  "getNews(BRK.B) converts dot symbol to BRK-B and returns valid http(s) URLs",
+  JSON.stringify(brkbNews[0]),
+);
+ok(
+  Array.isArray(nopeNews) && nopeNews.length === 0,
+  "getNews(NOPEXYZ) returns [] without throwing",
+  JSON.stringify(nopeNews),
+);
 
 console.log(failures ? `\n${failures} FAILURES` : "\nALL PASS");
 process.exit(failures ? 1 : 0);

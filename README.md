@@ -41,6 +41,13 @@ use. No API key, no account.
   sampling is not published anywhere over REST and can't be backfilled.
 - **Hover the chart** for a crosshair: the big price, change and time caption
   follow the candle under the pointer — at the line's tip, the live quote.
+- **Scrollable ticker news below the chart**: clicking a ticker fetches recent
+  headlines, publisher labels, relative timestamps, and article snippets in
+  parallel (5-minute cache; click any article to open it in your browser).
+  Robinhood's `/midlands/news/` returns empty results unauthenticated, so news
+  merges Yahoo Finance's unauthenticated RSS 2.0 feed (for article snippets) and
+  Search JSON feed (for exact publisher names and wire headlines), converting
+  dot symbols (`BRK.B` → `BRK-B`) automatically.
 - **Robinhood look**: green/red line colored by the range's direction, a faint
   area fill under the line, the big-price header with the range's change.
 - **Editable watchlist**: add a ticker in the field, remove one with its ×.
@@ -84,6 +91,8 @@ Endpoints used (all verified working unauthenticated, Dec 2026):
 GET https://api.robinhood.com/instruments/?symbol=VOO
 GET https://api.robinhood.com/quotes/?symbols=VOO,NVDA
 GET https://api.robinhood.com/marketdata/historicals/<instrument_id>/?span=…&interval=…&bounds=…
+GET https://feeds.finance.yahoo.com/rss/2.0/headline?s=NVDA&region=US&lang=en-US
+GET https://query2.finance.yahoo.com/v1/finance/search?q=NVDA&quotesCount=0&newsCount=12
 ```
 
 ## Development
